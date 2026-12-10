@@ -1,0 +1,296 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated user profile with isolated contact data.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "defaultWorkspaceId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "email", "defaultWorkspaceId", "createdAt", "updatedAt"]
+    },
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "System administrator allowlist entry keyed by user UID.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "grantedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "grantedAt"]
+    },
+    "Workspace": {
+      "title": "Workspace",
+      "description": "Organization workspace containing branches, products, stock ledger, and replenishment orders.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "code": { "type": "string", "minLength": 2, "maxLength": 24, "pattern": "^[A-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "name", "code", "createdAt", "updatedAt"]
+    },
+    "WorkspaceMember": {
+      "title": "WorkspaceMember",
+      "description": "Role-based and branch-scoped access assignment for a workspace user.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "role": {
+          "type": "string",
+          "enum": ["SUPER_ADMIN", "MAIN_BRANCH_MANAGER", "SUB_BRANCH_MANAGER", "BRANCH_STOREKEEPER", "AUDITOR"]
+        },
+        "branchId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "role", "branchId", "active", "createdAt", "updatedAt"]
+    },
+    "Branch": {
+      "title": "Branch",
+      "description": "Main Branch / Central Store or Sub-Branch master record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "code": { "type": "string", "minLength": 2, "maxLength": 32, "pattern": "^[A-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "type": { "type": "string", "enum": ["MAIN_BRANCH", "SUB_BRANCH"] },
+        "address": { "type": "string", "minLength": 2, "maxLength": 250 },
+        "contactName": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "contactPhone": { "type": "string", "minLength": 5, "maxLength": 32 },
+        "orderCutoffHour": { "type": "string", "minLength": 4, "maxLength": 10 },
+        "twoStepReceipt": { "type": "boolean" },
+        "active": { "type": "boolean" },
+        "locations": { "type": "array" },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "code", "name", "type", "address", "contactName", "contactPhone", "orderCutoffHour", "twoStepReceipt", "active", "locations", "createdBy", "createdAt", "updatedAt"]
+    },
+    "Product": {
+      "title": "Product",
+      "description": "Central product catalogue SKU and replenishment threshold parameters.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sku": { "type": "string", "minLength": 2, "maxLength": 40, "pattern": "^[A-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "category": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "subcategory": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "uom": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "packSize": { "type": "number" },
+        "variant": { "type": "string", "maxLength": 60 },
+        "barcode": { "type": "string", "maxLength": 64 },
+        "unitCost": { "type": "number" },
+        "minStock": { "type": "number" },
+        "reorderPoint": { "type": "number" },
+        "targetStock": { "type": "number" },
+        "active": { "type": "boolean" },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "sku", "name", "category", "subcategory", "uom", "packSize", "variant", "barcode", "unitCost", "minStock", "reorderPoint", "targetStock", "active", "createdBy", "createdAt", "updatedAt"]
+    },
+    "StockBalance": {
+      "title": "StockBalance",
+      "description": "Branch-level materialized stock quantities (On-Hand, Reserved, In-Transit).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "branchId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "productId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "locationName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "onHand": { "type": "number" },
+        "reserved": { "type": "number" },
+        "inTransit": { "type": "number" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "branchId", "productId", "locationName", "onHand", "reserved", "inTransit", "updatedBy", "updatedAt"]
+    },
+    "ReplenishmentOrder": {
+      "title": "ReplenishmentOrder",
+      "description": "Structured replenishment order between Sub-Branch and Main Branch.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orderNumber": { "type": "string", "minLength": 4, "maxLength": 40, "pattern": "^[A-Z0-9_\\-]+$" },
+        "sourceBranchId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "destinationBranchId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "status": {
+          "type": "string",
+          "enum": [
+            "Draft",
+            "Submitted",
+            "Under Review",
+            "Approved",
+            "Partially Approved",
+            "Rejected",
+            "Revision Requested",
+            "Picking",
+            "Packed",
+            "Dispatched",
+            "In Transit",
+            "Partially Received",
+            "Received",
+            "Closed",
+            "Cancelled",
+            "On Hold"
+          ]
+        },
+        "priority": { "type": "string", "enum": ["Normal", "High", "Urgent"] },
+        "requiredByDate": { "type": "string", "minLength": 8, "maxLength": 32 },
+        "remarks": { "type": "string", "maxLength": 500 },
+        "decisionRemarks": { "type": "string", "maxLength": 500 },
+        "dispatchRef": { "type": "string", "maxLength": 64 },
+        "transporter": { "type": "string", "maxLength": 100 },
+        "trackingRef": { "type": "string", "maxLength": 100 },
+        "lines": { "type": "array" },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "orderNumber", "sourceBranchId", "destinationBranchId", "status", "priority", "requiredByDate", "remarks", "decisionRemarks", "dispatchRef", "transporter", "trackingRef", "lines", "createdBy", "createdAt", "updatedAt"]
+    },
+    "StockLedgerEntry": {
+      "title": "StockLedgerEntry",
+      "description": "Immutable transaction-based inventory ledger movement record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "reference": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "movementType": {
+          "type": "string",
+          "enum": ["OPENING_STOCK", "CENTRAL_INWARD", "RESERVATION", "RELEASE_RESERVATION", "DISPATCH_OUT", "IN_TRANSIT_IN", "RECEIPT_IN", "ADJUSTMENT_DAMAGE", "ADJUSTMENT_LOSS", "ADJUSTMENT_EXPIRY", "RETURN_OUT", "RETURN_IN", "REVERSAL"]
+        },
+        "productId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "branchId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "counterpartyBranchId": { "type": "string", "maxLength": 128 },
+        "quantityDelta": { "type": "number" },
+        "balanceAfter": { "type": "number" },
+        "reason": { "type": "string", "maxLength": 300 },
+        "linkedEntryId": { "type": "string", "maxLength": 128 },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "reference", "movementType", "productId", "branchId", "counterpartyBranchId", "quantityDelta", "balanceAfter", "reason", "linkedEntryId", "createdBy", "createdAt"]
+    },
+    "DiscrepancyCase": {
+      "title": "DiscrepancyCase",
+      "description": "Shortage, excess, or damage discrepancy reported at branch goods receipt.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "dispatchRef": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "branchId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "productId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "type": { "type": "string", "enum": ["Shortage", "Excess", "Damage"] },
+        "quantity": { "type": "number" },
+        "status": { "type": "string", "enum": ["Open", "Under Investigation", "Resolved"] },
+        "notes": { "type": "string", "maxLength": 500 },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "orderId", "dispatchRef", "branchId", "productId", "type", "quantity", "status", "notes", "createdBy", "createdAt", "updatedAt"]
+    },
+    "ReturnRequest": {
+      "title": "ReturnRequest",
+      "description": "Branch-to-Main-Branch return request and authorization lifecycle.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "returnNumber": { "type": "string", "minLength": 4, "maxLength": 40, "pattern": "^[A-Z0-9_\\-]+$" },
+        "fromBranchId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "toBranchId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "productId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "quantity": { "type": "number" },
+        "reason": { "type": "string", "minLength": 3, "maxLength": 300 },
+        "status": { "type": "string", "enum": ["Requested", "Authorized", "Dispatched", "Received", "Rejected"] },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "returnNumber", "fromBranchId", "toBranchId", "productId", "quantity", "reason", "status", "createdBy", "createdAt", "updatedAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable operational audit record for governance and compliance.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "actorRole": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "action": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "entityType": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "entityRef": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "details": { "type": "string", "minLength": 2, "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "actorUid", "actorName", "actorRole", "action", "entityType", "entityRef", "details", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profiles isolated to the owner or system admin."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Trusted administrator lookup collection."
+    },
+    "/workspaces/{workspaceId}": {
+      "schema": { "$ref": "#/entities/Workspace" },
+      "description": "Organization workspace root container."
+    },
+    "/workspaces/{workspaceId}/members/{memberId}": {
+      "schema": { "$ref": "#/entities/WorkspaceMember" },
+      "description": "Workspace user role and branch assignments."
+    },
+    "/workspaces/{workspaceId}/branches/{branchId}": {
+      "schema": { "$ref": "#/entities/Branch" },
+      "description": "Main Branch and Sub-Branch master data."
+    },
+    "/workspaces/{workspaceId}/products/{productId}": {
+      "schema": { "$ref": "#/entities/Product" },
+      "description": "Central product catalogue and reorder thresholds."
+    },
+    "/workspaces/{workspaceId}/stockBalances/{balanceId}": {
+      "schema": { "$ref": "#/entities/StockBalance" },
+      "description": "Branch-scoped on-hand, reserved, and in-transit stock balances."
+    },
+    "/workspaces/{workspaceId}/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/ReplenishmentOrder" },
+      "description": "Replenishment orders between Sub-Branches and Main Branch."
+    },
+    "/workspaces/{workspaceId}/ledgerEntries/{entryId}": {
+      "schema": { "$ref": "#/entities/StockLedgerEntry" },
+      "description": "Append-only transaction-based stock ledger."
+    },
+    "/workspaces/{workspaceId}/discrepancies/{discrepancyId}": {
+      "schema": { "$ref": "#/entities/DiscrepancyCase" },
+      "description": "Branch receipt shortage, excess, and damage discrepancy cases."
+    },
+    "/workspaces/{workspaceId}/returns/{returnId}": {
+      "schema": { "$ref": "#/entities/ReturnRequest" },
+      "description": "Branch return requests and authorization records."
+    },
+    "/workspaces/{workspaceId}/auditLogs/{auditId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Append-only audit trail for operational accountability."
+    }
+  }
+}

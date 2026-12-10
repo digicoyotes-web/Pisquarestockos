@@ -1,0 +1,569 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // 1. Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Global Hardened Primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_-]+$');
+    }
+
+    function isValidCode(code) {
+      return code is string && code.size() >= 2 && code.size() <= 40 && code.matches('^[A-Z0-9_-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerified() &&
+        request.auth.token.email is string &&
+        request.auth.token.email.lower() == 'digicoyotes@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() ||
+        (isVerified() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    // Master Gate Workspace Membership Helpers
+    function workspaceExists(workspaceId) {
+      return exists(/databases/$(database)/documents/workspaces/$(workspaceId));
+    }
+
+    function isWorkspaceOwner(workspaceId) {
+      return isVerified() &&
+        workspaceExists(workspaceId) &&
+        get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerId == request.auth.uid;
+    }
+
+    function hasMemberDoc(workspaceId) {
+      return isVerified() &&
+        exists(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(request.auth.uid));
+    }
+
+    function memberData(workspaceId) {
+      return get(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(request.auth.uid)).data;
+    }
+
+    function isActiveMember(workspaceId) {
+      return isAdmin() || isWorkspaceOwner(workspaceId) ||
+        (hasMemberDoc(workspaceId) && memberData(workspaceId).active == true);
+    }
+
+    function memberRole(workspaceId) {
+      return (isAdmin() || isWorkspaceOwner(workspaceId))
+        ? 'SUPER_ADMIN'
+        : memberData(workspaceId).role;
+    }
+
+    function memberBranchId(workspaceId) {
+      return (isAdmin() || isWorkspaceOwner(workspaceId))
+        ? 'ALL'
+        : memberData(workspaceId).branchId;
+    }
+
+    function isOrgWideReader(workspaceId) {
+      return isActiveMember(workspaceId) &&
+        memberRole(workspaceId) in ['SUPER_ADMIN', 'MAIN_BRANCH_MANAGER', 'AUDITOR'];
+    }
+
+    function canManageMasters(workspaceId) {
+      return isActiveMember(workspaceId) && memberRole(workspaceId) == 'SUPER_ADMIN';
+    }
+
+    function canManageFulfilment(workspaceId) {
+      return isActiveMember(workspaceId) &&
+        memberRole(workspaceId) in ['SUPER_ADMIN', 'MAIN_BRANCH_MANAGER'];
+    }
+
+    function canOperateBranch(workspaceId, targetBranchId) {
+      return isActiveMember(workspaceId) && (
+        memberRole(workspaceId) in ['SUPER_ADMIN', 'MAIN_BRANCH_MANAGER'] ||
+        (memberRole(workspaceId) in ['SUB_BRANCH_MANAGER', 'BRANCH_STOREKEEPER'] &&
+          memberBranchId(workspaceId) == targetBranchId)
+      );
+    }
+
+    function canReadBranchScoped(workspaceId, targetBranchId) {
+      return isOrgWideReader(workspaceId) ||
+        (isActiveMember(workspaceId) && memberBranchId(workspaceId) == targetBranchId);
+    }
+
+    // 3. Entity Validation Blueprints (No existing() or diff() inside helpers)
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'defaultWorkspaceId', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'displayName', 'email', 'defaultWorkspaceId', 'createdAt', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.uid == request.auth.uid &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
+        isValidId(data.defaultWorkspaceId) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspace(data) {
+      return data.keys().hasAll(['ownerId', 'name', 'code', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'name', 'code', 'createdAt', 'updatedAt']) &&
+        isValidId(data.ownerId) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        isValidCode(data.code) && data.code.size() <= 24 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspaceMember(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'role', 'branchId', 'active', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'displayName', 'role', 'branchId', 'active', 'createdAt', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
+        data.role in ['SUPER_ADMIN', 'MAIN_BRANCH_MANAGER', 'SUB_BRANCH_MANAGER', 'BRANCH_STOREKEEPER', 'AUDITOR'] &&
+        isValidId(data.branchId) &&
+        data.active is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidBranch(data) {
+      return data.keys().hasAll(['id', 'code', 'name', 'type', 'address', 'contactName', 'contactPhone', 'orderCutoffHour', 'twoStepReceipt', 'active', 'locations', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'code', 'name', 'type', 'address', 'contactName', 'contactPhone', 'orderCutoffHour', 'twoStepReceipt', 'active', 'locations', 'createdBy', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        isValidCode(data.code) && data.code.size() <= 32 &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 120 &&
+        data.type in ['MAIN_BRANCH', 'SUB_BRANCH'] &&
+        data.address is string && data.address.size() >= 2 && data.address.size() <= 250 &&
+        data.contactName is string && data.contactName.size() >= 2 && data.contactName.size() <= 100 &&
+        data.contactPhone is string && data.contactPhone.size() >= 5 && data.contactPhone.size() <= 32 &&
+        data.orderCutoffHour is string && data.orderCutoffHour.size() >= 4 && data.orderCutoffHour.size() <= 10 &&
+        data.twoStepReceipt is bool &&
+        data.active is bool &&
+        data.locations is list && data.locations.size() >= 1 && data.locations.size() <= 10 && data.locations[0] is string &&
+        isValidId(data.createdBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidProduct(data) {
+      return data.keys().hasAll(['id', 'sku', 'name', 'category', 'subcategory', 'uom', 'packSize', 'variant', 'barcode', 'unitCost', 'minStock', 'reorderPoint', 'targetStock', 'active', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'sku', 'name', 'category', 'subcategory', 'uom', 'packSize', 'variant', 'barcode', 'unitCost', 'minStock', 'reorderPoint', 'targetStock', 'active', 'createdBy', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        isValidCode(data.sku) &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 140 &&
+        data.category is string && data.category.size() >= 2 && data.category.size() <= 60 &&
+        data.subcategory is string && data.subcategory.size() >= 1 && data.subcategory.size() <= 60 &&
+        data.uom is string && data.uom.size() >= 1 && data.uom.size() <= 24 &&
+        data.packSize is number && data.packSize >= 1 && data.packSize <= 100000 &&
+        data.variant is string && data.variant.size() <= 60 &&
+        data.barcode is string && data.barcode.size() <= 64 &&
+        data.unitCost is number && data.unitCost >= 0 && data.unitCost <= 10000000 &&
+        data.minStock is number && data.minStock >= 0 && data.minStock <= 10000000 &&
+        data.reorderPoint is number && data.reorderPoint >= 0 && data.reorderPoint <= 10000000 &&
+        data.targetStock is number && data.targetStock >= 0 && data.targetStock <= 10000000 &&
+        data.active is bool &&
+        isValidId(data.createdBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidStockBalance(data) {
+      return data.keys().hasAll(['id', 'branchId', 'productId', 'locationName', 'onHand', 'reserved', 'inTransit', 'updatedBy', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'branchId', 'productId', 'locationName', 'onHand', 'reserved', 'inTransit', 'updatedBy', 'updatedAt']) &&
+        isValidId(data.id) &&
+        isValidId(data.branchId) &&
+        isValidId(data.productId) &&
+        data.locationName is string && data.locationName.size() >= 1 && data.locationName.size() <= 80 &&
+        data.onHand is number && data.onHand >= 0 && data.onHand <= 10000000 &&
+        data.reserved is number && data.reserved >= 0 && data.reserved <= 10000000 &&
+        data.inTransit is number && data.inTransit >= 0 && data.inTransit <= 10000000 &&
+        isValidId(data.updatedBy) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidOrder(data) {
+      return data.keys().hasAll(['id', 'orderNumber', 'sourceBranchId', 'destinationBranchId', 'status', 'priority', 'requiredByDate', 'remarks', 'decisionRemarks', 'dispatchRef', 'transporter', 'trackingRef', 'lines', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'orderNumber', 'sourceBranchId', 'destinationBranchId', 'status', 'priority', 'requiredByDate', 'remarks', 'decisionRemarks', 'dispatchRef', 'transporter', 'trackingRef', 'lines', 'createdBy', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        isValidCode(data.orderNumber) &&
+        isValidId(data.sourceBranchId) &&
+        isValidId(data.destinationBranchId) &&
+        data.status in ['Draft', 'Submitted', 'Under Review', 'Approved', 'Partially Approved', 'Rejected', 'Revision Requested', 'Picking', 'Packed', 'Dispatched', 'In Transit', 'Partially Received', 'Received', 'Closed', 'Cancelled', 'On Hold'] &&
+        data.priority in ['Normal', 'High', 'Urgent'] &&
+        data.requiredByDate is string && data.requiredByDate.size() >= 8 && data.requiredByDate.size() <= 32 &&
+        data.remarks is string && data.remarks.size() <= 500 &&
+        data.decisionRemarks is string && data.decisionRemarks.size() <= 500 &&
+        data.dispatchRef is string && data.dispatchRef.size() <= 64 &&
+        data.transporter is string && data.transporter.size() <= 100 &&
+        data.trackingRef is string && data.trackingRef.size() <= 100 &&
+        data.lines is list && data.lines.size() >= 1 && data.lines.size() <= 30 && data.lines[0] is map &&
+        isValidId(data.createdBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidLedgerEntry(data) {
+      return data.keys().hasAll(['id', 'reference', 'movementType', 'productId', 'branchId', 'counterpartyBranchId', 'quantityDelta', 'balanceAfter', 'reason', 'linkedEntryId', 'createdBy', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'reference', 'movementType', 'productId', 'branchId', 'counterpartyBranchId', 'quantityDelta', 'balanceAfter', 'reason', 'linkedEntryId', 'createdBy', 'createdAt']) &&
+        isValidId(data.id) &&
+        data.reference is string && data.reference.size() >= 2 && data.reference.size() <= 64 &&
+        data.movementType in ['OPENING_STOCK', 'CENTRAL_INWARD', 'RESERVATION', 'RELEASE_RESERVATION', 'DISPATCH_OUT', 'IN_TRANSIT_IN', 'RECEIPT_IN', 'ADJUSTMENT_DAMAGE', 'ADJUSTMENT_LOSS', 'ADJUSTMENT_EXPIRY', 'RETURN_OUT', 'RETURN_IN', 'REVERSAL'] &&
+        isValidId(data.productId) &&
+        isValidId(data.branchId) &&
+        data.counterpartyBranchId is string && data.counterpartyBranchId.size() <= 128 &&
+        data.quantityDelta is number && data.quantityDelta >= -10000000 && data.quantityDelta <= 10000000 &&
+        data.balanceAfter is number && data.balanceAfter >= 0 && data.balanceAfter <= 10000000 &&
+        data.reason is string && data.reason.size() <= 300 &&
+        data.linkedEntryId is string && data.linkedEntryId.size() <= 128 &&
+        isValidId(data.createdBy) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidDiscrepancy(data) {
+      return data.keys().hasAll(['id', 'orderId', 'dispatchRef', 'branchId', 'productId', 'type', 'quantity', 'status', 'notes', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'orderId', 'dispatchRef', 'branchId', 'productId', 'type', 'quantity', 'status', 'notes', 'createdBy', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        isValidId(data.orderId) &&
+        data.dispatchRef is string && data.dispatchRef.size() >= 2 && data.dispatchRef.size() <= 64 &&
+        isValidId(data.branchId) &&
+        isValidId(data.productId) &&
+        data.type in ['Shortage', 'Excess', 'Damage'] &&
+        data.quantity is number && data.quantity >= 1 && data.quantity <= 10000000 &&
+        data.status in ['Open', 'Under Investigation', 'Resolved'] &&
+        data.notes is string && data.notes.size() <= 500 &&
+        isValidId(data.createdBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidReturnRequest(data) {
+      return data.keys().hasAll(['id', 'returnNumber', 'fromBranchId', 'toBranchId', 'productId', 'quantity', 'reason', 'status', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'returnNumber', 'fromBranchId', 'toBranchId', 'productId', 'quantity', 'reason', 'status', 'createdBy', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        isValidCode(data.returnNumber) &&
+        isValidId(data.fromBranchId) &&
+        isValidId(data.toBranchId) &&
+        isValidId(data.productId) &&
+        data.quantity is number && data.quantity >= 1 && data.quantity <= 10000000 &&
+        data.reason is string && data.reason.size() >= 3 && data.reason.size() <= 300 &&
+        data.status in ['Requested', 'Authorized', 'Dispatched', 'Received', 'Rejected'] &&
+        isValidId(data.createdBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['id', 'actorUid', 'actorName', 'actorRole', 'action', 'entityType', 'entityRef', 'details', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'actorUid', 'actorName', 'actorRole', 'action', 'entityType', 'entityRef', 'details', 'createdAt']) &&
+        isValidId(data.id) &&
+        isValidId(data.actorUid) &&
+        data.actorUid == request.auth.uid &&
+        data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 120 &&
+        data.actorRole is string && data.actorRole.size() >= 1 && data.actorRole.size() <= 40 &&
+        data.action is string && data.action.size() >= 2 && data.action.size() <= 80 &&
+        data.entityType is string && data.entityType.size() >= 2 && data.entityType.size() <= 40 &&
+        data.entityRef is string && data.entityRef.size() >= 1 && data.entityRef.size() <= 80 &&
+        data.details is string && data.details.size() >= 2 && data.details.size() <= 500 &&
+        data.createdAt is timestamp;
+    }
+
+    // 4. Collection Rules
+
+    // Users (PII strictly isolated to owner or admin)
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin() && resource.data.uid is string;
+      allow create: if isVerified() && isValidId(userId) && isOwner(userId) &&
+        isValidUserProfile(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(userId) && isValidUserProfile(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'defaultWorkspaceId', 'updatedAt']))
+        );
+      allow delete: if false;
+    }
+
+    // Admins (Bootstrapped admin or existing admin only)
+    match /admins/{userId} {
+      allow get: if isVerified() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin() && resource.data.uid is string;
+      allow create, update, delete: if isAdmin() && isValidId(userId);
+    }
+
+    // Workspaces (Master Gate root)
+    match /workspaces/{workspaceId} {
+      allow get: if isVerified() && isValidId(workspaceId) && (resource == null || isActiveMember(workspaceId));
+      allow list: if isVerified() && (isAdmin() || resource.data.ownerId == request.auth.uid);
+      allow create: if isVerified() && isValidId(workspaceId) &&
+        isValidWorkspace(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(workspaceId) &&
+        isValidWorkspace(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (existing().ownerId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'code', 'updatedAt']))
+        );
+      allow delete: if false;
+
+      // Workspace Members (RBAC source of truth)
+      match /members/{memberId} {
+        allow get: if isVerified() && isValidId(workspaceId) && isValidId(memberId) &&
+          (isOwner(memberId) || canManageMasters(workspaceId));
+        allow list: if isVerified() && isValidId(workspaceId) &&
+          (canManageMasters(workspaceId) || resource.data.uid == request.auth.uid);
+        allow create: if isVerified() && isValidId(workspaceId) && isValidId(memberId) &&
+          isValidWorkspaceMember(incoming()) &&
+          incoming().uid == memberId &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          canManageMasters(workspaceId);
+        allow update: if isVerified() && isValidId(workspaceId) && isValidId(memberId) &&
+          isValidWorkspaceMember(incoming()) &&
+          incoming().uid == existing().uid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            isAdmin() ||
+            (canManageMasters(workspaceId) && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'role', 'branchId', 'active', 'updatedAt']))
+          );
+        allow delete: if false;
+      }
+
+      // Branches Master
+      match /branches/{branchId} {
+        allow get: if isVerified() && isValidId(workspaceId) && isValidId(branchId) && isActiveMember(workspaceId);
+        allow list: if isVerified() && isValidId(workspaceId) &&
+          (isOrgWideReader(workspaceId) || (isActiveMember(workspaceId) && resource.data.id == memberBranchId(workspaceId)));
+        allow create: if isVerified() && isValidId(workspaceId) && isValidId(branchId) &&
+          isValidBranch(incoming()) &&
+          incoming().id == branchId &&
+          incoming().createdBy == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          canManageMasters(workspaceId);
+        allow update: if isVerified() && isValidId(workspaceId) && isValidId(branchId) &&
+          isValidBranch(incoming()) &&
+          incoming().id == existing().id &&
+          incoming().createdBy == existing().createdBy &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            isAdmin() ||
+            (canManageMasters(workspaceId) && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'name', 'type', 'address', 'contactName', 'contactPhone', 'orderCutoffHour', 'twoStepReceipt', 'active', 'locations', 'updatedAt']))
+          );
+        allow delete: if false;
+      }
+
+      // Product Catalogue Master
+      match /products/{productId} {
+        allow get: if isVerified() && isValidId(workspaceId) && isValidId(productId) && isActiveMember(workspaceId);
+        allow list: if isVerified() && isValidId(workspaceId) &&
+          (isOrgWideReader(workspaceId) || (isActiveMember(workspaceId) && resource.data.active == true));
+        allow create: if isVerified() && isValidId(workspaceId) && isValidId(productId) &&
+          isValidProduct(incoming()) &&
+          incoming().id == productId &&
+          incoming().createdBy == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          canManageMasters(workspaceId);
+        allow update: if isVerified() && isValidId(workspaceId) && isValidId(productId) &&
+          isValidProduct(incoming()) &&
+          incoming().id == existing().id &&
+          incoming().createdBy == existing().createdBy &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            isAdmin() ||
+            (canManageMasters(workspaceId) && incoming().diff(existing()).affectedKeys().hasOnly(['sku', 'name', 'category', 'subcategory', 'uom', 'packSize', 'variant', 'barcode', 'unitCost', 'minStock', 'reorderPoint', 'targetStock', 'active', 'updatedAt']))
+          );
+        allow delete: if false;
+      }
+
+      // Stock Balances (Branch-Isolated)
+      match /stockBalances/{balanceId} {
+        allow get: if isVerified() && isValidId(workspaceId) && isValidId(balanceId) &&
+          canReadBranchScoped(workspaceId, existing().branchId);
+        allow list: if isVerified() && isValidId(workspaceId) &&
+          canReadBranchScoped(workspaceId, resource.data.branchId);
+        allow create: if isVerified() && isValidId(workspaceId) && isValidId(balanceId) &&
+          isValidStockBalance(incoming()) &&
+          incoming().id == balanceId &&
+          incoming().updatedBy == request.auth.uid &&
+          incoming().updatedAt == request.time &&
+          canOperateBranch(workspaceId, incoming().branchId);
+        allow update: if isVerified() && isValidId(workspaceId) && isValidId(balanceId) &&
+          isValidStockBalance(incoming()) &&
+          incoming().id == existing().id &&
+          incoming().branchId == existing().branchId &&
+          incoming().productId == existing().productId &&
+          incoming().updatedBy == request.auth.uid &&
+          incoming().updatedAt == request.time && (
+            isAdmin() ||
+            (canOperateBranch(workspaceId, existing().branchId) &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['onHand', 'reserved', 'inTransit', 'locationName', 'updatedBy', 'updatedAt']))
+          );
+        allow delete: if false;
+      }
+
+      // Replenishment Orders (Branch-Isolated + Terminal State Lock)
+      match /orders/{orderId} {
+        allow get: if isVerified() && isValidId(workspaceId) && isValidId(orderId) &&
+          canReadBranchScoped(workspaceId, existing().destinationBranchId);
+        allow list: if isVerified() && isValidId(workspaceId) &&
+          canReadBranchScoped(workspaceId, resource.data.destinationBranchId);
+        allow create: if isVerified() && isValidId(workspaceId) && isValidId(orderId) &&
+          isValidOrder(incoming()) &&
+          incoming().id == orderId &&
+          incoming().createdBy == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time && (
+            (incoming().status in ['Draft', 'Submitted'] && canOperateBranch(workspaceId, incoming().destinationBranchId)) ||
+            isAdmin() ||
+            isWorkspaceOwner(workspaceId)
+          );
+        allow update: if isVerified() && isValidId(workspaceId) && isValidId(orderId) &&
+          isValidOrder(incoming()) &&
+          incoming().id == existing().id &&
+          incoming().orderNumber == existing().orderNumber &&
+          incoming().sourceBranchId == existing().sourceBranchId &&
+          incoming().destinationBranchId == existing().destinationBranchId &&
+          incoming().createdBy == existing().createdBy &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            isAdmin() ||
+            (
+              !(existing().status in ['Closed', 'Cancelled', 'Rejected']) && (
+                // Action: Workspace Master Order Sync
+                (canManageMasters(workspaceId) &&
+                  incoming().diff(existing()).affectedKeys().hasOnly(['status', 'priority', 'requiredByDate', 'remarks', 'decisionRemarks', 'dispatchRef', 'transporter', 'trackingRef', 'lines', 'updatedAt'])) ||
+                // Action: Sub-Branch Draft / Revision Amendment or Receipt Update
+                (canOperateBranch(workspaceId, existing().destinationBranchId) &&
+                  incoming().diff(existing()).affectedKeys().hasOnly(['status', 'priority', 'requiredByDate', 'remarks', 'lines', 'updatedAt'])) ||
+                // Action: Main Branch Review, Allocation, Picking, Packing, Dispatch
+                (canManageFulfilment(workspaceId) &&
+                  incoming().diff(existing()).affectedKeys().hasOnly(['status', 'decisionRemarks', 'dispatchRef', 'transporter', 'trackingRef', 'lines', 'updatedAt']))
+              )
+            )
+          );
+        allow delete: if false;
+      }
+
+      // Transaction-Based Stock Ledger (Append-Only)
+      match /ledgerEntries/{entryId} {
+        allow get: if isVerified() && isValidId(workspaceId) && isValidId(entryId) &&
+          canReadBranchScoped(workspaceId, existing().branchId);
+        allow list: if isVerified() && isValidId(workspaceId) &&
+          canReadBranchScoped(workspaceId, resource.data.branchId);
+        allow create: if isVerified() && isValidId(workspaceId) && isValidId(entryId) &&
+          isValidLedgerEntry(incoming()) &&
+          incoming().id == entryId &&
+          incoming().createdBy == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          canOperateBranch(workspaceId, incoming().branchId);
+        allow update, delete: if false;
+      }
+
+      // Discrepancy Cases (Branch-Isolated)
+      match /discrepancies/{discrepancyId} {
+        allow get: if isVerified() && isValidId(workspaceId) && isValidId(discrepancyId) &&
+          canReadBranchScoped(workspaceId, existing().branchId);
+        allow list: if isVerified() && isValidId(workspaceId) &&
+          canReadBranchScoped(workspaceId, resource.data.branchId);
+        allow create: if isVerified() && isValidId(workspaceId) && isValidId(discrepancyId) &&
+          isValidDiscrepancy(incoming()) &&
+          incoming().id == discrepancyId &&
+          incoming().createdBy == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          canOperateBranch(workspaceId, incoming().branchId);
+        allow update: if isVerified() && isValidId(workspaceId) && isValidId(discrepancyId) &&
+          isValidDiscrepancy(incoming()) &&
+          incoming().id == existing().id &&
+          incoming().orderId == existing().orderId &&
+          incoming().branchId == existing().branchId &&
+          incoming().productId == existing().productId &&
+          incoming().createdBy == existing().createdBy &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            isAdmin() ||
+            (existing().status != 'Resolved' && canManageFulfilment(workspaceId) &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'notes', 'updatedAt']))
+          );
+        allow delete: if false;
+      }
+
+      // Branch Return Requests
+      match /returns/{returnId} {
+        allow get: if isVerified() && isValidId(workspaceId) && isValidId(returnId) &&
+          canReadBranchScoped(workspaceId, existing().fromBranchId);
+        allow list: if isVerified() && isValidId(workspaceId) &&
+          canReadBranchScoped(workspaceId, resource.data.fromBranchId);
+        allow create: if isVerified() && isValidId(workspaceId) && isValidId(returnId) &&
+          isValidReturnRequest(incoming()) &&
+          incoming().id == returnId &&
+          incoming().createdBy == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          canOperateBranch(workspaceId, incoming().fromBranchId);
+        allow update: if isVerified() && isValidId(workspaceId) && isValidId(returnId) &&
+          isValidReturnRequest(incoming()) &&
+          incoming().id == existing().id &&
+          incoming().returnNumber == existing().returnNumber &&
+          incoming().fromBranchId == existing().fromBranchId &&
+          incoming().toBranchId == existing().toBranchId &&
+          incoming().productId == existing().productId &&
+          incoming().createdBy == existing().createdBy &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time && (
+            isAdmin() ||
+            (!(existing().status in ['Received', 'Rejected']) && (
+              (canOperateBranch(workspaceId, existing().fromBranchId) &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reason', 'updatedAt'])) ||
+              (canManageFulfilment(workspaceId) &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+            ))
+          );
+        allow delete: if false;
+      }
+
+      // Operational Audit Logs (Append-Only)
+      match /auditLogs/{auditId} {
+        allow get: if isVerified() && isValidId(workspaceId) && isValidId(auditId) && isOrgWideReader(workspaceId);
+        allow list: if isVerified() && isValidId(workspaceId) && isOrgWideReader(workspaceId);
+        allow create: if isVerified() && isValidId(workspaceId) && isValidId(auditId) &&
+          isValidAuditLog(incoming()) &&
+          incoming().id == auditId &&
+          incoming().createdAt == request.time &&
+          isActiveMember(workspaceId) &&
+          memberRole(workspaceId) != 'AUDITOR';
+        allow update, delete: if false;
+      }
+    }
+  }
+}
