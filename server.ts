@@ -69,13 +69,19 @@ const ALLOWED_USER_ROLES = new Set<UserRole>([
   'AUDITOR',
 ]);
 
-// In-memory active session registry & login rate limiter
+// In-memory active session registry, fallback stores, & failed-login rate limiter
 const activeSessions = new Map<string, SessionRecord>();
 const loginAttempts = new Map<string, { count: number; resetAt: number }>();
+let memoryAuthStore: AuthStoreData | null = null;
+let memoryWorkspaceStore: WorkspaceState | null = null;
 
 function ensureDataDir(): void {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+    }
+  } catch {
+    // Fallback to memory store if container filesystem is read-only
   }
 }
 
@@ -114,44 +120,60 @@ function getEnvOwnerConfig(): { username: string; password: string } | null {
 
 function readAuthStore(): AuthStoreData {
   ensureDataDir();
-  if (!fs.existsSync(AUTH_STORE_PATH)) {
-    return { owner: null, users: [] };
-  }
   try {
-    const raw = fs.readFileSync(AUTH_STORE_PATH, 'utf8');
-    const parsed = JSON.parse(raw) as Partial<AuthStoreData>;
-    return {
-      owner: parsed.owner ?? null,
-      users: Array.isArray(parsed.users) ? parsed.users : [],
-    };
+    if (fs.existsSync(AUTH_STORE_PATH)) {
+      const raw = fs.readFileSync(AUTH_STORE_PATH, 'utf8');
+      const parsed = JSON.parse(raw) as Partial<AuthStoreData>;
+      const data: AuthStoreData = {
+        owner: parsed.owner ?? null,
+        users: Array.isArray(parsed.users) ? parsed.users : [],
+      };
+      memoryAuthStore = data;
+      return data;
+    }
   } catch {
-    return { owner: null, users: [] };
+    // Fall back to in-memory copy if file read fails
   }
+  return memoryAuthStore ?? { owner: null, users: [] };
 }
 
 function writeAuthStore(data: AuthStoreData): void {
+  memoryAuthStore = data;
   ensureDataDir();
-  const tmpPath = `${AUTH_STORE_PATH}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), { mode: 0o600 });
-  fs.renameSync(tmpPath, AUTH_STORE_PATH);
+  try {
+    const tmpPath = `${AUTH_STORE_PATH}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), { mode: 0o600 });
+    fs.renameSync(tmpPath, AUTH_STORE_PATH);
+  } catch {
+    // Keep serving from memoryAuthStore if disk write is blocked
+  }
 }
 
 function readWorkspaceStore(): WorkspaceState | null {
   ensureDataDir();
-  if (!fs.existsSync(WORKSPACE_STORE_PATH)) return null;
   try {
-    const raw = fs.readFileSync(WORKSPACE_STORE_PATH, 'utf8');
-    return JSON.parse(raw) as WorkspaceState;
+    if (fs.existsSync(WORKSPACE_STORE_PATH)) {
+      const raw = fs.readFileSync(WORKSPACE_STORE_PATH, 'utf8');
+      const parsed = JSON.parse(raw) as WorkspaceState;
+      memoryWorkspaceStore = parsed;
+      return parsed;
+    }
   } catch {
-    return null;
+    // Fall back to in-memory copy if file read fails
   }
+  return memoryWorkspaceStore;
 }
 
 function writeWorkspaceStore(state: WorkspaceState): void {
+  memoryWorkspaceStore = state;
   ensureDataDir();
-  const tmpPath = `${WORKSPACE_STORE_PATH}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(state), { mode: 0o600 });
-  fs.renameSync(tmpPath, WORKSPACE_STORE_PATH);
+  try {
+    const tmpPath = `${WORKSPACE_STORE_PATH}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(state), { mode: 0o600 });
+    fs.renameSync(tmpPath, WORKSPACE_STORE_PATH);
+  } catch {
+    // Keep serving from memoryWorkspaceStore if disk write is blocked
+  }
 }
 
 function toSummary(acc: StoredAuthAccount): AuthAccountSummary {
@@ -173,11 +195,12 @@ function toSummary(acc: StoredAuthAccount): AuthAccountSummary {
 
 function buildEnvOwnerSummary(username: string): AuthAccountSummary {
   const nowIso = new Date().toISOString();
+  const emailLocal = username.replace(/[^a-z0-9._-]/g, '.') || 'owner';
   return {
     id: 'owner-primary',
     username,
     name: 'Workspace Owner',
-    email: `${username}@pisquare-ops.in`,
+    email: `${emailLocal}@pisquare-ops.in`,
     accountType: 'OWNER',
     role: 'SUPER_ADMIN',
     branchId: 'ALL',
@@ -263,16 +286,27 @@ function extractBearer(req: Request): string | null {
   return header.slice(7).trim() || null;
 }
 
-function checkLoginRateLimit(ip: string): boolean {
+function isLoginRateLimited(ip: string): boolean {
+  const now = Date.now();
+  const entry = loginAttempts.get(ip);
+  if (!entry || now > entry.resetAt) {
+    return false;
+  }
+  return entry.count >= 25;
+}
+
+function recordFailedLogin(ip: string): void {
   const now = Date.now();
   const entry = loginAttempts.get(ip);
   if (!entry || now > entry.resetAt) {
     loginAttempts.set(ip, { count: 1, resetAt: now + 5 * 60 * 1000 });
-    return true;
+    return;
   }
-  if (entry.count >= 25) return false;
   entry.count += 1;
-  return true;
+}
+
+function clearLoginAttempts(ip: string): void {
+  loginAttempts.delete(ip);
 }
 
 function requireAuth(allowPasswordChangeScope = false) {
@@ -329,11 +363,15 @@ function requireOwner(req: AuthedRequest, res: Response, next: NextFunction): vo
 
 async function startServer(): Promise<void> {
   const app = express();
+  app.set('trust proxy', 1);
   app.disable('x-powered-by');
   app.use(express.json({ limit: '2mb' }));
   app.use('/api/auth', (_req: Request, res: Response, next: NextFunction) => {
     res.setHeader('Cache-Control', 'no-store');
     next();
+  });
+  app.get('/favicon.ico', (_req: Request, res: Response) => {
+    res.status(204).end();
   });
 
   // 1. Auth Status — tells login screen whether permanent Owner credentials are set up
@@ -412,8 +450,8 @@ async function startServer(): Promise<void> {
   // 3. Unified Login for Owner (permanent password) and Users (1-day password rotation)
   app.post('/api/auth/login', (req: Request, res: Response) => {
     const ip = req.ip || 'local';
-    if (!checkLoginRateLimit(ip)) {
-      res.status(429).json({ error: 'Too many login attempts. Please wait a few minutes.' });
+    if (isLoginRateLimited(ip)) {
+      res.status(429).json({ error: 'Too many failed login attempts. Please wait a few minutes.' });
       return;
     }
 
@@ -434,9 +472,11 @@ async function startServer(): Promise<void> {
     if (envOwner) {
       if (username === envOwner.username) {
         if (!verifyPlainConstantTime(rawPassword, envOwner.password)) {
+          recordFailedLogin(ip);
           res.status(401).json({ error: 'Invalid username or password.' });
           return;
         }
+        clearLoginAttempts(ip);
         const ownerSummary = buildEnvOwnerSummary(envOwner.username);
         const token = issueSessionToken(ownerSummary.id, 'OWNER', 'full');
         res.json({
@@ -449,9 +489,11 @@ async function startServer(): Promise<void> {
       }
     } else if (store.owner && username === store.owner.username) {
       if (!verifyScryptPassword(rawPassword, store.owner.passwordSalt, store.owner.passwordHash)) {
+        recordFailedLogin(ip);
         res.status(401).json({ error: 'Invalid username or password.' });
         return;
       }
+      clearLoginAttempts(ip);
       const ownerSummary = toSummary(store.owner);
       const token = issueSessionToken(ownerSummary.id, 'OWNER', 'full');
       res.json({
@@ -466,6 +508,7 @@ async function startServer(): Promise<void> {
     // Check standard User accounts (subject to strict 1-day / 24-hour password expiry)
     const userRecord = store.users.find((u) => u.username === username);
     if (!userRecord) {
+      recordFailedLogin(ip);
       res.status(401).json({ error: 'Invalid username or password.' });
       return;
     }
@@ -474,10 +517,12 @@ async function startServer(): Promise<void> {
       return;
     }
     if (!verifyScryptPassword(rawPassword, userRecord.passwordSalt, userRecord.passwordHash)) {
+      recordFailedLogin(ip);
       res.status(401).json({ error: 'Invalid username or password.' });
       return;
     }
 
+    clearLoginAttempts(ip);
     const summary = toSummary(userRecord);
     const pwStatus = evaluatePasswordStatus(summary);
 
@@ -817,6 +862,17 @@ async function startServer(): Promise<void> {
     writeWorkspaceStore(body.workspace);
     res.json({ ok: true, savedAt: new Date().toISOString() });
   });
+
+  // Consistent JSON error handler for API routes (e.g., malformed JSON payloads)
+  app.use(
+    '/api',
+    (err: Error & { status?: number }, _req: Request, res: Response, _next: NextFunction) => {
+      const status = typeof err.status === 'number' ? err.status : 500;
+      res.status(status).json({
+        error: status === 400 ? 'Invalid request payload.' : 'An unexpected server error occurred.',
+      });
+    },
+  );
 
   // Frontend Vite Dev Middleware or Static Production Serving
   if (process.env.NODE_ENV !== 'production') {

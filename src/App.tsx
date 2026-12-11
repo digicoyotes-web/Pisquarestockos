@@ -31,7 +31,11 @@ import {
   evaluatePasswordStatus,
   type AuthAccountSummary,
 } from './domain/authPolicy';
-import { loadLocalWorkspace, saveLocalWorkspace } from './services/workspaceSync';
+import {
+  isValidWorkspaceState,
+  loadLocalWorkspace,
+  saveLocalWorkspace,
+} from './services/workspaceSync';
 import {
   ApiAuthError,
   fetchAuthStatus,
@@ -241,7 +245,7 @@ function StockOSWorkspace() {
     // Load server-persisted workspace state if present
     try {
       const { workspace } = await fetchServerWorkspace(session.token);
-      if (workspace) {
+      if (isValidWorkspaceState(workspace)) {
         setFullState(workspace);
       }
     } catch {
@@ -275,7 +279,16 @@ function StockOSWorkspace() {
   // Map logged-in auth account into WorkspaceUser permissions & branch scope
   const currentUser: WorkspaceUser = useMemo(() => {
     if (!authAccount) {
-      return fullState.users[0];
+      return (
+        fullState.users[0] ?? {
+          id: 'owner-fallback',
+          name: 'Workspace Owner',
+          email: 'owner@pisquare-ops.in',
+          role: 'SUPER_ADMIN',
+          branchId: 'ALL',
+          active: true,
+        }
+      );
     }
     return {
       id: authAccount.id,

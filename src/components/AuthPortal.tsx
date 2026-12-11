@@ -544,6 +544,8 @@ export function AuthPortal({
                     ? authStatus.envOwnerManaged
                       ? 'Owner credentials are active from your configured environment secrets. Enter your permanent Owner username and password.'
                       : 'Sign in with your permanent Owner username and password.'
+                    : authStatus.userCount === 0
+                    ? 'No staff User accounts exist yet. Sign in on the Owner Login tab and open Team & Roles to generate staff logins.'
                     : 'Sign in with your assigned staff username. Passwords must be updated every 24 hours.'}
                 </p>
               </div>

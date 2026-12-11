@@ -188,6 +188,9 @@ export function UsersRolesView({
     void loadAccounts();
   }, [loadAccounts]);
 
+  const defaultSubBranchId =
+    state.branches.find((b) => b.type === 'SUB_BRANCH' && b.active)?.id ?? 'br-west';
+
   const openBlankCreateModal = () => {
     setFormError(null);
     setName('');
@@ -197,7 +200,7 @@ export function UsersRolesView({
     setPassword(generateSecurePassword());
     setShowCreatePw(true);
     setRole('SUB_BRANCH_MANAGER');
-    setBranchId('br-west');
+    setBranchId(defaultSubBranchId);
     setForceFirstChange(false);
     setCreateOpen(true);
   };
@@ -213,7 +216,14 @@ export function UsersRolesView({
       setUsernameTouched(true);
       setEmail(nextPreset.email);
       setRole(nextPreset.role);
-      setBranchId(nextPreset.branchId === 'ALL' ? 'br-west' : nextPreset.branchId);
+      const presetBranchActive = state.branches.some(
+        (b) => b.id === nextPreset.branchId && b.active,
+      );
+      setBranchId(
+        nextPreset.branchId === 'ALL' || !presetBranchActive
+          ? defaultSubBranchId
+          : nextPreset.branchId,
+      );
     } else {
       const idx = loginUsers.length + 1;
       setName(`Branch Operator ${idx}`);
@@ -221,7 +231,7 @@ export function UsersRolesView({
       setUsernameTouched(true);
       setEmail(`staff.user${idx}@pisquare-ops.in`);
       setRole('SUB_BRANCH_MANAGER');
-      setBranchId('br-west');
+      setBranchId(defaultSubBranchId);
     }
     setPassword(generateSecurePassword());
     setShowCreatePw(true);
@@ -232,12 +242,35 @@ export function UsersRolesView({
   const handleCopyIssued = async () => {
     if (!issuedNotice) return;
     const text = `StockOS User Login\nUsername: ${issuedNotice.username}\n24-Hour Password: ${issuedNotice.password}\nRole: ${issuedNotice.roleLabel}`;
+    let copied = false;
     try {
-      await navigator.clipboard.writeText(text);
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      }
+    } catch {
+      copied = false;
+    }
+    if (!copied) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        copied = document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch {
+        copied = false;
+      }
+    }
+    if (copied) {
       setCopiedNotice(true);
       window.setTimeout(() => setCopiedNotice(false), 2000);
-    } catch {
-      onNotify('Copy unavailable in this browser context. Please copy manually.', 'warning');
+    } else {
+      onNotify('Select and copy the username and password directly from the banner.', 'info');
     }
   };
 
