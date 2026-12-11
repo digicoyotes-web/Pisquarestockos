@@ -4,6 +4,8 @@ import {
   USER_PASSWORD_MAX_AGE_MS,
   computePasswordExpiresAt,
   evaluatePasswordStatus,
+  generateSecurePassword,
+  suggestUsernameFromName,
   validatePasswordRotation,
   validatePasswordStrength,
   validateUsername,
@@ -89,4 +91,23 @@ test('username and password rotation validators enforce format, strength, and no
   assert.ok(validatePasswordRotation('OldPass123', 'OldPass123', 'OldPass123'));
   assert.ok(validatePasswordRotation('OldPass123', 'NewPass123', 'Mismatch123'));
   assert.equal(validatePasswordRotation('OldPass123', 'NewPass456', 'NewPass456'), null);
+});
+
+test('generateSecurePassword creates strong, unambiguous, unique 24-hour passwords', () => {
+  const seen = new Set<string>();
+  for (let i = 0; i < 20; i += 1) {
+    const pw = generateSecurePassword();
+    assert.match(pw, /^[A-HJ-NP-Za-hj-km-np-z2-9]{4}-[A-HJ-NP-Za-hj-km-np-z2-9]{4}-[A-HJ-NP-Za-hj-km-np-z2-9]{4}$/);
+    assert.equal(validatePasswordStrength(pw), null);
+    assert.equal(/[0O1Il]/.test(pw), false);
+    assert.equal(seen.has(pw), false);
+    seen.add(pw);
+  }
+});
+
+test('suggestUsernameFromName derives clean valid usernames from full names', () => {
+  const suggested = suggestUsernameFromName('Meera Deshmukh-Patil');
+  assert.equal(suggested, 'meera.deshmukhpatil');
+  assert.equal(validateUsername(suggested), null);
+  assert.equal(suggestUsernameFromName('  Rajesh   Kulkarni  '), 'rajesh.kulkarni');
 });

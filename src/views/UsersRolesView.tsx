@@ -1,19 +1,26 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   AlertCircle,
+  Check,
   Clock,
+  Copy,
+  Eye,
+  EyeOff,
   KeyRound,
   Loader2,
   Plus,
   RefreshCw,
   ShieldCheck,
   Trash2,
+  UserPlus,
   X,
 } from 'lucide-react';
 import type { UserRole, WorkspaceState, WorkspaceUser } from '../domain/types';
 import { getPermissions, ROLE_PERMISSION_MATRIX } from '../domain/permissions';
 import {
   evaluatePasswordStatus,
+  generateSecurePassword,
+  suggestUsernameFromName,
   validatePasswordStrength,
   validateUsername,
   type AuthAccountSummary,
@@ -38,6 +45,14 @@ interface Props {
   onNotify: (text: string, tone?: 'success' | 'info' | 'warning') => void;
 }
 
+interface IssuedCredentialNotice {
+  name: string;
+  username: string;
+  password: string;
+  roleLabel: string;
+  forceChangeOnFirstLogin: boolean;
+}
+
 const ROLES_ORDER: UserRole[] = [
   'SUPER_ADMIN',
   'MAIN_BRANCH_MANAGER',
@@ -51,6 +66,50 @@ const ASSIGNABLE_USER_ROLES: UserRole[] = [
   'SUB_BRANCH_MANAGER',
   'BRANCH_STOREKEEPER',
   'AUDITOR',
+];
+
+const STAFF_PRESETS: Array<{
+  name: string;
+  username: string;
+  email: string;
+  role: UserRole;
+  branchId: string;
+}> = [
+  {
+    name: 'Meera Deshmukh',
+    username: 'meera.west',
+    email: 'meera.d@pisquare-ops.in',
+    role: 'SUB_BRANCH_MANAGER',
+    branchId: 'br-west',
+  },
+  {
+    name: 'Rajesh Kulkarni',
+    username: 'rajesh.central',
+    email: 'rajesh.k@pisquare-ops.in',
+    role: 'MAIN_BRANCH_MANAGER',
+    branchId: 'br-main',
+  },
+  {
+    name: 'Suresh Patil',
+    username: 'suresh.store',
+    email: 'suresh.p@pisquare-ops.in',
+    role: 'BRANCH_STOREKEEPER',
+    branchId: 'br-west',
+  },
+  {
+    name: 'Vikramjit Gill',
+    username: 'vikramjit.north',
+    email: 'vikramjit.g@pisquare-ops.in',
+    role: 'SUB_BRANCH_MANAGER',
+    branchId: 'br-north',
+  },
+  {
+    name: 'Kavita Iyer',
+    username: 'kavita.audit',
+    email: 'kavita.i@pisquare-ops.in',
+    role: 'AUDITOR',
+    branchId: 'ALL',
+  },
 ];
 
 const MATRIX_CAPABILITIES: Array<{
@@ -83,12 +142,18 @@ export function UsersRolesView({
   const [loading, setLoading] = useState(isOwnerAccount);
   const [loadError, setLoadError] = useState<string | null>(null);
 
+  // Ephemeral one-time issued credentials banner (never stored in plaintext)
+  const [issuedNotice, setIssuedNotice] = useState<IssuedCredentialNotice | null>(null);
+  const [copiedNotice, setCopiedNotice] = useState(false);
+
   // Create User Login modal state
   const [createOpen, setCreateOpen] = useState(false);
   const [name, setName] = useState('');
   const [username, setUsername] = useState('');
+  const [usernameTouched, setUsernameTouched] = useState(false);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showCreatePw, setShowCreatePw] = useState(true);
   const [role, setRole] = useState<UserRole>('SUB_BRANCH_MANAGER');
   const [branchId, setBranchId] = useState<string>('br-west');
   const [forceFirstChange, setForceFirstChange] = useState(false);
@@ -98,6 +163,7 @@ export function UsersRolesView({
   // Reset Password modal state
   const [resetTarget, setResetTarget] = useState<AuthAccountSummary | null>(null);
   const [resetPassword, setResetPassword] = useState('');
+  const [showResetPw, setShowResetPw] = useState(true);
   const [resetForceChange, setResetForceChange] = useState(true);
   const [resetError, setResetError] = useState<string | null>(null);
 
@@ -121,6 +187,59 @@ export function UsersRolesView({
   useEffect(() => {
     void loadAccounts();
   }, [loadAccounts]);
+
+  const openBlankCreateModal = () => {
+    setFormError(null);
+    setName('');
+    setUsername('');
+    setUsernameTouched(false);
+    setEmail('');
+    setPassword(generateSecurePassword());
+    setShowCreatePw(true);
+    setRole('SUB_BRANCH_MANAGER');
+    setBranchId('br-west');
+    setForceFirstChange(false);
+    setCreateOpen(true);
+  };
+
+  const openGeneratedStaffModal = () => {
+    const existing = new Set(loginUsers.map((u) => u.username.toLowerCase()));
+    const nextPreset = STAFF_PRESETS.find((p) => !existing.has(p.username));
+
+    setFormError(null);
+    if (nextPreset) {
+      setName(nextPreset.name);
+      setUsername(nextPreset.username);
+      setUsernameTouched(true);
+      setEmail(nextPreset.email);
+      setRole(nextPreset.role);
+      setBranchId(nextPreset.branchId === 'ALL' ? 'br-west' : nextPreset.branchId);
+    } else {
+      const idx = loginUsers.length + 1;
+      setName(`Branch Operator ${idx}`);
+      setUsername(`staff.user${idx}`);
+      setUsernameTouched(true);
+      setEmail(`staff.user${idx}@pisquare-ops.in`);
+      setRole('SUB_BRANCH_MANAGER');
+      setBranchId('br-west');
+    }
+    setPassword(generateSecurePassword());
+    setShowCreatePw(true);
+    setForceFirstChange(false);
+    setCreateOpen(true);
+  };
+
+  const handleCopyIssued = async () => {
+    if (!issuedNotice) return;
+    const text = `StockOS User Login\nUsername: ${issuedNotice.username}\n24-Hour Password: ${issuedNotice.password}\nRole: ${issuedNotice.roleLabel}`;
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedNotice(true);
+      window.setTimeout(() => setCopiedNotice(false), 2000);
+    } catch {
+      onNotify('Copy unavailable in this browser context. Please copy manually.', 'warning');
+    }
+  };
 
   const handleCreateUser = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -148,6 +267,7 @@ export function UsersRolesView({
         ? state.branches.find((b) => b.type === 'MAIN_BRANCH')?.id ?? 'br-main'
         : branchId;
 
+    const issuedPw = password;
     setSubmitting(true);
     try {
       const { user } = await createLoginUser(authToken, {
@@ -156,13 +276,20 @@ export function UsersRolesView({
         email: email.trim() || `${username.trim().toLowerCase()}@pisquare-ops.in`,
         role,
         branchId: assignedBranch,
-        password,
+        password: issuedPw,
         forcePasswordChange: forceFirstChange,
       });
 
       setLoginUsers((prev) => [...prev, user]);
+      setIssuedNotice({
+        name: user.name,
+        username: user.username,
+        password: issuedPw,
+        roleLabel: ROLE_PERMISSION_MATRIX[user.role].label,
+        forceChangeOnFirstLogin: forceFirstChange,
+      });
+      setCopiedNotice(false);
 
-      // Also record in workspace audit log & directory
       const directoryEntry: WorkspaceUser = {
         id: user.id,
         name: user.name,
@@ -215,15 +342,24 @@ export function UsersRolesView({
       setResetError(pwErr);
       return;
     }
+    const issuedPw = resetPassword;
     setSubmitting(true);
     try {
       const { user } = await resetLoginUserPassword(
         authToken,
         resetTarget.id,
-        resetPassword,
+        issuedPw,
         resetForceChange,
       );
       setLoginUsers((prev) => prev.map((u) => (u.id === user.id ? user : u)));
+      setIssuedNotice({
+        name: user.name,
+        username: user.username,
+        password: issuedPw,
+        roleLabel: ROLE_PERMISSION_MATRIX[user.role].label,
+        forceChangeOnFirstLogin: resetForceChange,
+      });
+      setCopiedNotice(false);
       onNotify(`Password reset for "${user.username}".`, 'success');
       setResetTarget(null);
       setResetPassword('');
@@ -254,10 +390,7 @@ export function UsersRolesView({
     try {
       const { user } = await toggleLoginUserActive(authToken, target.id, !target.active);
       setLoginUsers((prev) => prev.map((u) => (u.id === user.id ? user : u)));
-      onNotify(
-        `${user.username} is now ${user.active ? 'active' : 'suspended'}.`,
-        'info',
-      );
+      onNotify(`${user.username} is now ${user.active ? 'active' : 'suspended'}.`, 'info');
     } catch (err) {
       onNotify(
         err instanceof ApiAuthError ? err.message : 'Could not update account status.',
@@ -292,19 +425,81 @@ export function UsersRolesView({
           </p>
         </div>
         {isOwnerAccount && perms.canManageUsers && (
-          <button
-            type="button"
-            onClick={() => {
-              setFormError(null);
-              setCreateOpen(true);
-            }}
-            className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold bg-indigo-600 text-white rounded-xl hover:bg-indigo-700 transition-colors whitespace-nowrap shrink-0 shadow-[0_2px_6px_rgba(79,70,229,0.22)]"
-          >
-            <Plus className="w-4 h-4" />
-            Add User Login
-          </button>
+          <div className="flex items-center gap-2.5 flex-wrap shrink-0">
+            <button
+              type="button"
+              onClick={openGeneratedStaffModal}
+              className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold text-indigo-700 bg-white border border-indigo-200 rounded-xl hover:bg-indigo-50 transition-colors whitespace-nowrap"
+            >
+              <UserPlus className="w-4 h-4" />
+              Generate Staff Login
+            </button>
+            <button
+              type="button"
+              onClick={openBlankCreateModal}
+              className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold bg-indigo-600 text-white rounded-xl hover:bg-indigo-700 transition-colors whitespace-nowrap shadow-[0_2px_6px_rgba(79,70,229,0.22)]"
+            >
+              <Plus className="w-4 h-4" />
+              Add User Login
+            </button>
+          </div>
         )}
       </div>
+
+      {/* One-Time Copyable Issued Credentials Card */}
+      {issuedNotice && (
+        <section className="surface-card rounded-2xl p-5 border-indigo-200 bg-indigo-50/45 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="space-y-1.5 min-w-0">
+            <div className="flex items-center gap-2 text-xs font-semibold text-indigo-900">
+              <KeyRound className="w-4 h-4 text-indigo-600 shrink-0" />
+              <span>
+                Issued 24-Hour Login for {issuedNotice.name} ({issuedNotice.roleLabel})
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-xs text-slate-700">
+              <span>
+                Username:{' '}
+                <strong className="font-mono text-slate-900 select-all">
+                  {issuedNotice.username}
+                </strong>
+              </span>
+              <span>
+                Password:{' '}
+                <strong className="font-mono text-slate-900 select-all">
+                  {issuedNotice.password}
+                </strong>
+              </span>
+              <span className="text-slate-500">
+                {issuedNotice.forceChangeOnFirstLogin
+                  ? 'Must change on first login · 24h cycle'
+                  : 'Valid for 24 hours (1 day)'}
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-500">
+              Share these credentials now—for security, the password is only hashed on the server
+              and cannot be viewed again after dismissing this banner.
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => void handleCopyIssued()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-indigo-600 rounded-xl hover:bg-indigo-700 transition-colors whitespace-nowrap"
+            >
+              {copiedNotice ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+              {copiedNotice ? 'Copied' : 'Copy Login'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setIssuedNotice(null)}
+              aria-label="Dismiss issued credentials"
+              className="p-2 text-slate-500 hover:text-slate-800 hover:bg-white rounded-xl transition-colors"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </section>
+      )}
 
       {/* Owner & User Login Accounts Table */}
       <section className="surface-card rounded-2xl overflow-hidden">
@@ -373,9 +568,7 @@ export function UsersRolesView({
                     </span>
                   </td>
                   {isOwnerAccount && (
-                    <td className="py-3.5 pl-4 pr-6 text-right text-slate-400">
-                      Primary Owner
-                    </td>
+                    <td className="py-3.5 pl-4 pr-6 text-right text-slate-400">Primary Owner</td>
                   )}
                 </tr>
               )}
@@ -432,7 +625,8 @@ export function UsersRolesView({
                             type="button"
                             onClick={() => {
                               setResetTarget(u);
-                              setResetPassword('');
+                              setResetPassword(generateSecurePassword());
+                              setShowResetPw(true);
                               setResetForceChange(true);
                               setResetError(null);
                             }}
@@ -474,10 +668,19 @@ export function UsersRolesView({
                 <tr>
                   <td
                     colSpan={isOwnerAccount ? 6 : 5}
-                    className="py-8 px-6 text-center text-xs text-slate-500"
+                    className="py-9 px-6 text-center text-xs text-slate-500"
                   >
-                    No staff User logins created yet. Click <strong>Add User Login</strong> to create
-                    a user account with automatic 24-hour password expiry.
+                    <p>No staff User logins created yet.</p>
+                    {isOwnerAccount && (
+                      <button
+                        type="button"
+                        onClick={openGeneratedStaffModal}
+                        className="mt-3 inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 rounded-xl transition-colors"
+                      >
+                        <UserPlus className="w-3.5 h-3.5" />
+                        Generate First Staff User Login
+                      </button>
+                    )}
                   </td>
                 </tr>
               )}
@@ -516,7 +719,9 @@ export function UsersRolesView({
                     const allowed = Boolean(ROLE_PERMISSION_MATRIX[r][cap.key]);
                     return (
                       <td key={r} className="py-2.5 px-3 text-center font-mono">
-                        <span className={allowed ? 'text-emerald-700 font-semibold' : 'text-slate-300'}>
+                        <span
+                          className={allowed ? 'text-emerald-700 font-semibold' : 'text-slate-300'}
+                        >
                           {allowed ? 'Allow' : '—'}
                         </span>
                       </td>
@@ -571,7 +776,13 @@ export function UsersRolesView({
                   type="text"
                   required
                   value={name}
-                  onChange={(e) => setName(e.target.value)}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setName(val);
+                    if (!usernameTouched) {
+                      setUsername(suggestUsernameFromName(val));
+                    }
+                  }}
                   placeholder="e.g. Meera Deshmukh"
                   className="w-full px-3.5 py-2 text-sm border border-[#E2E5F0] rounded-xl focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
                 />
@@ -590,9 +801,12 @@ export function UsersRolesView({
                     type="text"
                     required
                     value={username}
-                    onChange={(e) => setUsername(e.target.value)}
+                    onChange={(e) => {
+                      setUsernameTouched(true);
+                      setUsername(e.target.value);
+                    }}
                     placeholder="e.g. meera.west"
-                    className="w-full px-3.5 py-2 text-sm border border-[#E2E5F0] rounded-xl focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
+                    className="w-full px-3.5 py-2 text-sm font-mono border border-[#E2E5F0] rounded-xl focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
                   />
                 </div>
                 <div>
@@ -614,21 +828,41 @@ export function UsersRolesView({
               </div>
 
               <div>
-                <label
-                  htmlFor="usr-password"
-                  className="block text-xs font-medium text-slate-700 mb-1"
-                >
-                  Initial 24-Hour Password
-                </label>
-                <input
-                  id="usr-password"
-                  type="password"
-                  required
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Min. 8 chars with letters & numbers"
-                  className="w-full px-3.5 py-2 text-sm border border-[#E2E5F0] rounded-xl focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
-                />
+                <div className="flex items-center justify-between mb-1">
+                  <label htmlFor="usr-password" className="block text-xs font-medium text-slate-700">
+                    Initial 24-Hour Password
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPassword(generateSecurePassword());
+                      setShowCreatePw(true);
+                    }}
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-indigo-600 hover:text-indigo-800"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    Generate New
+                  </button>
+                </div>
+                <div className="relative">
+                  <input
+                    id="usr-password"
+                    type={showCreatePw ? 'text' : 'password'}
+                    required
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="Min. 8 chars with letters & numbers"
+                    className="w-full pl-3.5 pr-10 py-2 text-sm font-mono border border-[#E2E5F0] rounded-xl focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowCreatePw((v) => !v)}
+                    aria-label={showCreatePw ? 'Hide password' : 'Show password'}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
+                  >
+                    {showCreatePw ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -741,21 +975,44 @@ export function UsersRolesView({
                 </div>
               )}
               <div>
-                <label
-                  htmlFor="reset-new-pw"
-                  className="block text-xs font-medium text-slate-700 mb-1"
-                >
-                  New Temporary Password
-                </label>
-                <input
-                  id="reset-new-pw"
-                  type="password"
-                  required
-                  value={resetPassword}
-                  onChange={(e) => setResetPassword(e.target.value)}
-                  placeholder="Min. 8 chars with letters & numbers"
-                  className="w-full px-3.5 py-2 text-sm border border-[#E2E5F0] rounded-xl focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
-                />
+                <div className="flex items-center justify-between mb-1">
+                  <label
+                    htmlFor="reset-new-pw"
+                    className="block text-xs font-medium text-slate-700"
+                  >
+                    New Temporary Password
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setResetPassword(generateSecurePassword());
+                      setShowResetPw(true);
+                    }}
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-indigo-600 hover:text-indigo-800"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    Generate New
+                  </button>
+                </div>
+                <div className="relative">
+                  <input
+                    id="reset-new-pw"
+                    type={showResetPw ? 'text' : 'password'}
+                    required
+                    value={resetPassword}
+                    onChange={(e) => setResetPassword(e.target.value)}
+                    placeholder="Min. 8 chars with letters & numbers"
+                    className="w-full pl-3.5 pr-10 py-2 text-sm font-mono border border-[#E2E5F0] rounded-xl focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowResetPw((v) => !v)}
+                    aria-label={showResetPw ? 'Hide password' : 'Show password'}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
+                  >
+                    {showResetPw ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
               </div>
               <label className="flex items-center gap-2 text-xs text-slate-600">
                 <input

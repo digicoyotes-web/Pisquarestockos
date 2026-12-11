@@ -128,3 +128,56 @@ export function validatePasswordRotation(
   }
   return null;
 }
+
+// CSPRNG high-entropy 24-hour password generator (excludes ambiguous 0/O/1/I/l chars)
+export function generateSecurePassword(): string {
+  const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+  const lower = 'abcdefghjkmnpqrstuvwxyz';
+  const digits = '23456789';
+  const all = upper + lower + digits;
+
+  const pick = (charset: string) => {
+    const buf = new Uint32Array(1);
+    globalThis.crypto.getRandomValues(buf);
+    return charset[buf[0] % charset.length];
+  };
+
+  // Guarantee uppercase, lowercase, and digit mix in readable 4-4-4 grouped format
+  const chars = [
+    pick(upper),
+    pick(lower),
+    pick(digits),
+    pick(all),
+    pick(lower),
+    pick(upper),
+    pick(digits),
+    pick(all),
+    pick(upper),
+    pick(digits),
+    pick(lower),
+    pick(all),
+  ];
+
+  // Fisher-Yates shuffle using crypto RNG
+  const rand = new Uint32Array(chars.length);
+  globalThis.crypto.getRandomValues(rand);
+  for (let i = chars.length - 1; i > 0; i -= 1) {
+    const j = rand[i] % (i + 1);
+    [chars[i], chars[j]] = [chars[j], chars[i]];
+  }
+
+  return `${chars.slice(0, 4).join('')}-${chars.slice(4, 8).join('')}-${chars.slice(8, 12).join('')}`;
+}
+
+export function suggestUsernameFromName(fullName: string): string {
+  const clean = fullName
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, '')
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .join('.');
+  return clean.slice(0, 32);
+}
+
