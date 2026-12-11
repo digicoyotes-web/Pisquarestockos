@@ -1,0 +1,842 @@
+import 'dotenv/config';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import express from 'express';
+import type { NextFunction, Request, Response } from 'express';
+import type { UserRole, WorkspaceState } from './src/domain/types.ts';
+import {
+  USER_PASSWORD_MAX_AGE_MS,
+  computePasswordExpiresAt,
+  evaluatePasswordStatus,
+  normalizeUsername,
+  validatePasswordStrength,
+  validateUsername,
+  type AccountType,
+  type AuthAccountSummary,
+} from './src/domain/authPolicy.ts';
+
+interface StoredAuthAccount {
+  id: string;
+  username: string;
+  name: string;
+  email: string;
+  accountType: AccountType;
+  role: UserRole;
+  branchId: string;
+  active: boolean;
+  passwordSalt: string;
+  passwordHash: string;
+  passwordUpdatedAt: string;
+  forcePasswordChange: boolean;
+  createdAt: string;
+}
+
+interface AuthStoreData {
+  owner: StoredAuthAccount | null;
+  users: StoredAuthAccount[];
+}
+
+type SessionScope = 'full' | 'password_change';
+
+interface SessionRecord {
+  jti: string;
+  accountId: string;
+  accountType: AccountType;
+  scope: SessionScope;
+  exp: number;
+}
+
+interface AuthedRequest extends Request {
+  authSession?: SessionRecord;
+  authAccount?: AuthAccountSummary;
+}
+
+const PORT = Number(process.env.PORT || 3000);
+const DATA_DIR = path.resolve(process.cwd(), '.data');
+const AUTH_STORE_PATH = path.resolve(DATA_DIR, 'auth-store.json');
+const WORKSPACE_STORE_PATH = path.resolve(DATA_DIR, 'workspace-store.json');
+const SESSION_SECRET =
+  process.env.AUTH_SESSION_SECRET && process.env.AUTH_SESSION_SECRET.trim().length >= 16
+    ? process.env.AUTH_SESSION_SECRET.trim()
+    : crypto.randomBytes(32).toString('hex');
+
+const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours max session token lifetime
+const ALLOWED_USER_ROLES = new Set<UserRole>([
+  'MAIN_BRANCH_MANAGER',
+  'SUB_BRANCH_MANAGER',
+  'BRANCH_STOREKEEPER',
+  'AUDITOR',
+]);
+
+// In-memory active session registry & login rate limiter
+const activeSessions = new Map<string, SessionRecord>();
+const loginAttempts = new Map<string, { count: number; resetAt: number }>();
+
+function ensureDataDir(): void {
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+  }
+}
+
+function hashPassword(password: string, existingSalt?: string): { salt: string; hash: string } {
+  const salt = existingSalt || crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return { salt, hash: derived };
+}
+
+function verifyScryptPassword(password: string, salt: string, storedHashHex: string): boolean {
+  try {
+    const derived = crypto.scryptSync(password, salt, 64);
+    const stored = Buffer.from(storedHashHex, 'hex');
+    if (derived.length !== stored.length) return false;
+    return crypto.timingSafeEqual(derived, stored);
+  } catch {
+    return false;
+  }
+}
+
+function verifyPlainConstantTime(candidate: string, expected: string): boolean {
+  const a = crypto.createHash('sha256').update(candidate).digest();
+  const b = crypto.createHash('sha256').update(expected).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+function getEnvOwnerConfig(): { username: string; password: string } | null {
+  const password = (process.env.OWNER_PASSWORD ?? '').trim();
+  if (!password) return null;
+  const rawUsername = (process.env.OWNER_USERNAME ?? '').trim() || 'owner';
+  return {
+    username: normalizeUsername(rawUsername),
+    password,
+  };
+}
+
+function readAuthStore(): AuthStoreData {
+  ensureDataDir();
+  if (!fs.existsSync(AUTH_STORE_PATH)) {
+    return { owner: null, users: [] };
+  }
+  try {
+    const raw = fs.readFileSync(AUTH_STORE_PATH, 'utf8');
+    const parsed = JSON.parse(raw) as Partial<AuthStoreData>;
+    return {
+      owner: parsed.owner ?? null,
+      users: Array.isArray(parsed.users) ? parsed.users : [],
+    };
+  } catch {
+    return { owner: null, users: [] };
+  }
+}
+
+function writeAuthStore(data: AuthStoreData): void {
+  ensureDataDir();
+  const tmpPath = `${AUTH_STORE_PATH}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), { mode: 0o600 });
+  fs.renameSync(tmpPath, AUTH_STORE_PATH);
+}
+
+function readWorkspaceStore(): WorkspaceState | null {
+  ensureDataDir();
+  if (!fs.existsSync(WORKSPACE_STORE_PATH)) return null;
+  try {
+    const raw = fs.readFileSync(WORKSPACE_STORE_PATH, 'utf8');
+    return JSON.parse(raw) as WorkspaceState;
+  } catch {
+    return null;
+  }
+}
+
+function writeWorkspaceStore(state: WorkspaceState): void {
+  ensureDataDir();
+  const tmpPath = `${WORKSPACE_STORE_PATH}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(state), { mode: 0o600 });
+  fs.renameSync(tmpPath, WORKSPACE_STORE_PATH);
+}
+
+function toSummary(acc: StoredAuthAccount): AuthAccountSummary {
+  return {
+    id: acc.id,
+    username: acc.username,
+    name: acc.name,
+    email: acc.email,
+    accountType: acc.accountType,
+    role: acc.role,
+    branchId: acc.branchId,
+    active: acc.active,
+    passwordUpdatedAt: acc.passwordUpdatedAt,
+    passwordExpiresAt: computePasswordExpiresAt(acc.accountType, acc.passwordUpdatedAt),
+    forcePasswordChange: acc.accountType === 'OWNER' ? false : acc.forcePasswordChange,
+    createdAt: acc.createdAt,
+  };
+}
+
+function buildEnvOwnerSummary(username: string): AuthAccountSummary {
+  const nowIso = new Date().toISOString();
+  return {
+    id: 'owner-primary',
+    username,
+    name: 'Workspace Owner',
+    email: `${username}@pisquare-ops.in`,
+    accountType: 'OWNER',
+    role: 'SUPER_ADMIN',
+    branchId: 'ALL',
+    active: true,
+    passwordUpdatedAt: nowIso,
+    passwordExpiresAt: null,
+    forcePasswordChange: false,
+    createdAt: nowIso,
+  };
+}
+
+function resolveAccountSummary(accountId: string): AuthAccountSummary | null {
+  const envOwner = getEnvOwnerConfig();
+  if (envOwner && accountId === 'owner-primary') {
+    return buildEnvOwnerSummary(envOwner.username);
+  }
+  const store = readAuthStore();
+  if (store.owner && store.owner.id === accountId) {
+    return toSummary(store.owner);
+  }
+  const user = store.users.find((u) => u.id === accountId);
+  return user ? toSummary(user) : null;
+}
+
+function issueSessionToken(
+  accountId: string,
+  accountType: AccountType,
+  scope: SessionScope,
+): string {
+  const jti = crypto.randomBytes(24).toString('hex');
+  const exp = Date.now() + (scope === 'password_change' ? 15 * 60 * 1000 : SESSION_TTL_MS);
+  const record: SessionRecord = { jti, accountId, accountType, scope, exp };
+  activeSessions.set(jti, record);
+
+  const payload = Buffer.from(JSON.stringify({ jti, exp }), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifySessionToken(token: string): SessionRecord | null {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payload, sig] = parts;
+  const expectedSig = crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(payload)
+    .digest('base64url');
+  const a = Buffer.from(sig, 'utf8');
+  const b = Buffer.from(expectedSig, 'utf8');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+
+  try {
+    const decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
+      jti?: string;
+      exp?: number;
+    };
+    if (!decoded.jti || typeof decoded.exp !== 'number' || decoded.exp < Date.now()) {
+      if (decoded.jti) activeSessions.delete(decoded.jti);
+      return null;
+    }
+    const record = activeSessions.get(decoded.jti);
+    if (!record || record.exp < Date.now()) {
+      activeSessions.delete(decoded.jti);
+      return null;
+    }
+    return record;
+  } catch {
+    return null;
+  }
+}
+
+function revokeSessionsForAccount(accountId: string): void {
+  for (const [jti, sess] of activeSessions.entries()) {
+    if (sess.accountId === accountId) {
+      activeSessions.delete(jti);
+    }
+  }
+}
+
+function extractBearer(req: Request): string | null {
+  const header = req.headers.authorization;
+  if (!header || !header.startsWith('Bearer ')) return null;
+  return header.slice(7).trim() || null;
+}
+
+function checkLoginRateLimit(ip: string): boolean {
+  const now = Date.now();
+  const entry = loginAttempts.get(ip);
+  if (!entry || now > entry.resetAt) {
+    loginAttempts.set(ip, { count: 1, resetAt: now + 5 * 60 * 1000 });
+    return true;
+  }
+  if (entry.count >= 25) return false;
+  entry.count += 1;
+  return true;
+}
+
+function requireAuth(allowPasswordChangeScope = false) {
+  return (req: AuthedRequest, res: Response, next: NextFunction): void => {
+    const token = extractBearer(req);
+    if (!token) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const session = verifySessionToken(token);
+    if (!session) {
+      res.status(401).json({ error: 'Session is invalid or has expired. Please sign in again.' });
+      return;
+    }
+    const account = resolveAccountSummary(session.accountId);
+    if (!account || !account.active) {
+      activeSessions.delete(session.jti);
+      res.status(401).json({ error: 'Account is unavailable or suspended.' });
+      return;
+    }
+
+    if (!allowPasswordChangeScope) {
+      if (session.scope !== 'full') {
+        res.status(403).json({
+          code: 'PASSWORD_EXPIRED',
+          error: 'You must change your password before accessing the workspace.',
+        });
+        return;
+      }
+      // Re-verify 1-day user password expiry on every protected request
+      const pwStatus = evaluatePasswordStatus(account);
+      if (pwStatus.mustChange) {
+        res.status(403).json({
+          code: 'PASSWORD_EXPIRED',
+          error: 'Your 24-hour user password has expired. Please update your password to continue.',
+        });
+        return;
+      }
+    }
+
+    req.authSession = session;
+    req.authAccount = account;
+    next();
+  };
+}
+
+function requireOwner(req: AuthedRequest, res: Response, next: NextFunction): void {
+  if (!req.authAccount || req.authAccount.accountType !== 'OWNER') {
+    res.status(403).json({ error: 'Only the Workspace Owner can manage login accounts.' });
+    return;
+  }
+  next();
+}
+
+async function startServer(): Promise<void> {
+  const app = express();
+  app.disable('x-powered-by');
+  app.use(express.json({ limit: '2mb' }));
+  app.use('/api/auth', (_req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('Cache-Control', 'no-store');
+    next();
+  });
+
+  // 1. Auth Status — tells login screen whether permanent Owner credentials are set up
+  app.get('/api/auth/status', (_req: Request, res: Response) => {
+    const envOwner = getEnvOwnerConfig();
+    const store = readAuthStore();
+    const ownerConfigured = Boolean(envOwner || store.owner);
+    res.json({
+      ownerConfigured,
+      envOwnerManaged: Boolean(envOwner),
+      userCount: store.users.length,
+      userPasswordMaxAgeHours: USER_PASSWORD_MAX_AGE_MS / (60 * 60 * 1000),
+    });
+  });
+
+  // 2. First-Run Permanent Owner Setup (one-time bootstrap locked once claimed or env-configured)
+  app.post('/api/auth/setup-owner', (req: Request, res: Response) => {
+    const envOwner = getEnvOwnerConfig();
+    const store = readAuthStore();
+    if (envOwner || store.owner) {
+      res.status(409).json({
+        error: 'Permanent Owner credentials have already been configured.',
+      });
+      return;
+    }
+
+    const body = req.body as Record<string, unknown>;
+    const rawUsername = typeof body.username === 'string' ? body.username : '';
+    const rawName = typeof body.name === 'string' ? body.name.trim() : '';
+    const rawPassword = typeof body.password === 'string' ? body.password : '';
+
+    const userErr = validateUsername(rawUsername);
+    if (userErr) {
+      res.status(400).json({ error: userErr });
+      return;
+    }
+    const pwErr = validatePasswordStrength(rawPassword);
+    if (pwErr) {
+      res.status(400).json({ error: pwErr });
+      return;
+    }
+
+    const username = normalizeUsername(rawUsername);
+    const name = rawName.length >= 2 && rawName.length <= 80 ? rawName : 'Workspace Owner';
+    const { salt, hash } = hashPassword(rawPassword);
+    const nowIso = new Date().toISOString();
+
+    const ownerRecord: StoredAuthAccount = {
+      id: 'owner-primary',
+      username,
+      name,
+      email: `${username}@pisquare-ops.in`,
+      accountType: 'OWNER',
+      role: 'SUPER_ADMIN',
+      branchId: 'ALL',
+      active: true,
+      passwordSalt: salt,
+      passwordHash: hash,
+      passwordUpdatedAt: nowIso,
+      forcePasswordChange: false,
+      createdAt: nowIso,
+    };
+
+    store.owner = ownerRecord;
+    writeAuthStore(store);
+
+    const token = issueSessionToken(ownerRecord.id, 'OWNER', 'full');
+    res.status(201).json({
+      token,
+      scope: 'full',
+      requiresPasswordChange: false,
+      user: toSummary(ownerRecord),
+    });
+  });
+
+  // 3. Unified Login for Owner (permanent password) and Users (1-day password rotation)
+  app.post('/api/auth/login', (req: Request, res: Response) => {
+    const ip = req.ip || 'local';
+    if (!checkLoginRateLimit(ip)) {
+      res.status(429).json({ error: 'Too many login attempts. Please wait a few minutes.' });
+      return;
+    }
+
+    const body = req.body as Record<string, unknown>;
+    const rawUsername = typeof body.username === 'string' ? body.username : '';
+    const rawPassword = typeof body.password === 'string' ? body.password : '';
+
+    if (!rawUsername.trim() || !rawPassword) {
+      res.status(400).json({ error: 'Enter both username and password.' });
+      return;
+    }
+
+    const username = normalizeUsername(rawUsername);
+    const envOwner = getEnvOwnerConfig();
+    const store = readAuthStore();
+
+    // Check permanent Owner first (env credentials always take precedence)
+    if (envOwner) {
+      if (username === envOwner.username) {
+        if (!verifyPlainConstantTime(rawPassword, envOwner.password)) {
+          res.status(401).json({ error: 'Invalid username or password.' });
+          return;
+        }
+        const ownerSummary = buildEnvOwnerSummary(envOwner.username);
+        const token = issueSessionToken(ownerSummary.id, 'OWNER', 'full');
+        res.json({
+          token,
+          scope: 'full',
+          requiresPasswordChange: false,
+          user: ownerSummary,
+        });
+        return;
+      }
+    } else if (store.owner && username === store.owner.username) {
+      if (!verifyScryptPassword(rawPassword, store.owner.passwordSalt, store.owner.passwordHash)) {
+        res.status(401).json({ error: 'Invalid username or password.' });
+        return;
+      }
+      const ownerSummary = toSummary(store.owner);
+      const token = issueSessionToken(ownerSummary.id, 'OWNER', 'full');
+      res.json({
+        token,
+        scope: 'full',
+        requiresPasswordChange: false,
+        user: ownerSummary,
+      });
+      return;
+    }
+
+    // Check standard User accounts (subject to strict 1-day / 24-hour password expiry)
+    const userRecord = store.users.find((u) => u.username === username);
+    if (!userRecord) {
+      res.status(401).json({ error: 'Invalid username or password.' });
+      return;
+    }
+    if (!userRecord.active) {
+      res.status(403).json({ error: 'This user account has been suspended by the Owner.' });
+      return;
+    }
+    if (!verifyScryptPassword(rawPassword, userRecord.passwordSalt, userRecord.passwordHash)) {
+      res.status(401).json({ error: 'Invalid username or password.' });
+      return;
+    }
+
+    const summary = toSummary(userRecord);
+    const pwStatus = evaluatePasswordStatus(summary);
+
+    if (pwStatus.mustChange) {
+      const token = issueSessionToken(userRecord.id, 'USER', 'password_change');
+      res.json({
+        token,
+        scope: 'password_change',
+        requiresPasswordChange: true,
+        reason: pwStatus.expired ? 'expired' : 'forced',
+        user: summary,
+      });
+      return;
+    }
+
+    const token = issueSessionToken(userRecord.id, 'USER', 'full');
+    res.json({
+      token,
+      scope: 'full',
+      requiresPasswordChange: false,
+      user: summary,
+    });
+  });
+
+  // 4. Current Session Profile
+  app.get('/api/auth/me', requireAuth(true), (req: AuthedRequest, res: Response) => {
+    const account = req.authAccount!;
+    const session = req.authSession!;
+    const pwStatus = evaluatePasswordStatus(account);
+    res.json({
+      user: account,
+      scope: session.scope,
+      requiresPasswordChange: pwStatus.mustChange,
+      passwordStatus: pwStatus,
+    });
+  });
+
+  // 5. Logout — revokes current Bearer token server-side
+  app.post('/api/auth/logout', (req: Request, res: Response) => {
+    const token = extractBearer(req);
+    if (token) {
+      const session = verifySessionToken(token);
+      if (session) activeSessions.delete(session.jti);
+    }
+    res.json({ ok: true });
+  });
+
+  // 6. Change Password for Users (handles both mandatory 1-day expiry rotation & voluntary changes)
+  app.post('/api/auth/change-password', requireAuth(true), (req: AuthedRequest, res: Response) => {
+    const account = req.authAccount!;
+    const session = req.authSession!;
+
+    if (account.accountType === 'OWNER') {
+      res.status(403).json({
+        error:
+          'Owner credentials are permanent and managed via environment configuration or initial setup.',
+      });
+      return;
+    }
+
+    const body = req.body as Record<string, unknown>;
+    const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword : '';
+    const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
+
+    if (!currentPassword || !newPassword) {
+      res.status(400).json({ error: 'Both current password and new password are required.' });
+      return;
+    }
+
+    const pwErr = validatePasswordStrength(newPassword);
+    if (pwErr) {
+      res.status(400).json({ error: pwErr });
+      return;
+    }
+    if (currentPassword === newPassword) {
+      res.status(400).json({ error: 'New password must be different from your current password.' });
+      return;
+    }
+
+    const store = readAuthStore();
+    const idx = store.users.findIndex((u) => u.id === account.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'User account not found.' });
+      return;
+    }
+
+    const target = store.users[idx];
+    if (!verifyScryptPassword(currentPassword, target.passwordSalt, target.passwordHash)) {
+      res.status(401).json({ error: 'Current password is incorrect.' });
+      return;
+    }
+
+    const { salt, hash } = hashPassword(newPassword);
+    const nowIso = new Date().toISOString();
+    store.users[idx] = {
+      ...target,
+      passwordSalt: salt,
+      passwordHash: hash,
+      passwordUpdatedAt: nowIso,
+      forcePasswordChange: false,
+    };
+    writeAuthStore(store);
+
+    // Revoke previous token and issue a fresh full-access session valid for the new 24h cycle
+    activeSessions.delete(session.jti);
+    const updatedSummary = toSummary(store.users[idx]);
+    const newToken = issueSessionToken(updatedSummary.id, 'USER', 'full');
+
+    res.json({
+      token: newToken,
+      scope: 'full',
+      requiresPasswordChange: false,
+      user: updatedSummary,
+    });
+  });
+
+  // 7. Owner User Account Directory (Owner-only)
+  app.get('/api/auth/users', requireAuth(), requireOwner, (_req: AuthedRequest, res: Response) => {
+    const envOwner = getEnvOwnerConfig();
+    const store = readAuthStore();
+    const ownerSummary = envOwner
+      ? buildEnvOwnerSummary(envOwner.username)
+      : store.owner
+      ? toSummary(store.owner)
+      : null;
+
+    res.json({
+      owner: ownerSummary,
+      users: store.users.map(toSummary),
+    });
+  });
+
+  // 8. Owner Creates a Standard User Login Account (1-day password rotation applies automatically)
+  app.post('/api/auth/users', requireAuth(), requireOwner, (req: AuthedRequest, res: Response) => {
+    const body = req.body as Record<string, unknown>;
+    const rawUsername = typeof body.username === 'string' ? body.username : '';
+    const rawName = typeof body.name === 'string' ? body.name.trim() : '';
+    const rawEmail = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    const rawPassword = typeof body.password === 'string' ? body.password : '';
+    const rawRole = typeof body.role === 'string' ? (body.role as UserRole) : 'SUB_BRANCH_MANAGER';
+    const rawBranchId = typeof body.branchId === 'string' ? body.branchId.trim() : 'br-west';
+    const forceOnFirstLogin = Boolean(body.forcePasswordChange);
+
+    const userErr = validateUsername(rawUsername);
+    if (userErr) {
+      res.status(400).json({ error: userErr });
+      return;
+    }
+    if (rawName.length < 2 || rawName.length > 80) {
+      res.status(400).json({ error: 'Full name must be between 2 and 80 characters.' });
+      return;
+    }
+    const pwErr = validatePasswordStrength(rawPassword);
+    if (pwErr) {
+      res.status(400).json({ error: pwErr });
+      return;
+    }
+    if (!ALLOWED_USER_ROLES.has(rawRole)) {
+      res.status(400).json({ error: 'Invalid role selected for user account.' });
+      return;
+    }
+
+    const username = normalizeUsername(rawUsername);
+    const envOwner = getEnvOwnerConfig();
+    const store = readAuthStore();
+    const ownerUsername = envOwner ? envOwner.username : store.owner?.username;
+
+    if (username === ownerUsername || store.users.some((u) => u.username === username)) {
+      res.status(409).json({ error: `Username "${username}" is already in use.` });
+      return;
+    }
+
+    const assignedBranch =
+      rawRole === 'AUDITOR'
+        ? 'ALL'
+        : rawRole === 'MAIN_BRANCH_MANAGER'
+        ? 'br-main'
+        : rawBranchId || 'br-west';
+
+    const { salt, hash } = hashPassword(rawPassword);
+    const nowIso = new Date().toISOString();
+    const newAccount: StoredAuthAccount = {
+      id: `usr-${crypto.randomBytes(6).toString('hex')}`,
+      username,
+      name: rawName,
+      email: rawEmail || `${username}@pisquare-ops.in`,
+      accountType: 'USER',
+      role: rawRole,
+      branchId: assignedBranch,
+      active: true,
+      passwordSalt: salt,
+      passwordHash: hash,
+      passwordUpdatedAt: nowIso,
+      forcePasswordChange: forceOnFirstLogin,
+      createdAt: nowIso,
+    };
+
+    store.users.push(newAccount);
+    writeAuthStore(store);
+
+    res.status(201).json({ user: toSummary(newAccount) });
+  });
+
+  // 9. Owner Resets a User's Password (fresh temporary password)
+  app.post(
+    '/api/auth/users/:id/reset-password',
+    requireAuth(),
+    requireOwner,
+    (req: AuthedRequest, res: Response) => {
+      const id = String(req.params.id || '');
+      const body = req.body as Record<string, unknown>;
+      const newPassword = typeof body.password === 'string' ? body.password : '';
+      const forceOnNextLogin = body.forcePasswordChange !== false;
+
+      const pwErr = validatePasswordStrength(newPassword);
+      if (pwErr) {
+        res.status(400).json({ error: pwErr });
+        return;
+      }
+
+      const store = readAuthStore();
+      const idx = store.users.findIndex((u) => u.id === id);
+      if (idx === -1) {
+        res.status(404).json({ error: 'User account not found.' });
+        return;
+      }
+
+      const { salt, hash } = hashPassword(newPassword);
+      store.users[idx] = {
+        ...store.users[idx],
+        passwordSalt: salt,
+        passwordHash: hash,
+        passwordUpdatedAt: new Date().toISOString(),
+        forcePasswordChange: forceOnNextLogin,
+      };
+      writeAuthStore(store);
+      revokeSessionsForAccount(id);
+
+      res.json({ user: toSummary(store.users[idx]) });
+    },
+  );
+
+  // 10. Owner Immediately Expires a User's 1-Day Password Window
+  app.post(
+    '/api/auth/users/:id/expire-password',
+    requireAuth(),
+    requireOwner,
+    (req: AuthedRequest, res: Response) => {
+      const id = String(req.params.id || '');
+      const store = readAuthStore();
+      const idx = store.users.findIndex((u) => u.id === id);
+      if (idx === -1) {
+        res.status(404).json({ error: 'User account not found.' });
+        return;
+      }
+
+      // Set passwordUpdatedAt to 25 hours ago so 1-day expiry triggers immediately
+      const expiredIso = new Date(Date.now() - (USER_PASSWORD_MAX_AGE_MS + 60 * 60 * 1000)).toISOString();
+      store.users[idx] = {
+        ...store.users[idx],
+        passwordUpdatedAt: expiredIso,
+        forcePasswordChange: true,
+      };
+      writeAuthStore(store);
+      revokeSessionsForAccount(id);
+
+      res.json({ user: toSummary(store.users[idx]) });
+    },
+  );
+
+  // 11. Owner Toggles Active Status / Updates User Metadata
+  app.patch(
+    '/api/auth/users/:id',
+    requireAuth(),
+    requireOwner,
+    (req: AuthedRequest, res: Response) => {
+      const id = String(req.params.id || '');
+      const body = req.body as Record<string, unknown>;
+      const store = readAuthStore();
+      const idx = store.users.findIndex((u) => u.id === id);
+      if (idx === -1) {
+        res.status(404).json({ error: 'User account not found.' });
+        return;
+      }
+
+      const current = store.users[idx];
+      const nextActive = typeof body.active === 'boolean' ? body.active : current.active;
+      store.users[idx] = {
+        ...current,
+        active: nextActive,
+      };
+      writeAuthStore(store);
+      if (!nextActive) {
+        revokeSessionsForAccount(id);
+      }
+      res.json({ user: toSummary(store.users[idx]) });
+    },
+  );
+
+  // 12. Owner Deletes a User Login Account
+  app.delete(
+    '/api/auth/users/:id',
+    requireAuth(),
+    requireOwner,
+    (req: AuthedRequest, res: Response) => {
+      const id = String(req.params.id || '');
+      const store = readAuthStore();
+      const nextUsers = store.users.filter((u) => u.id !== id);
+      if (nextUsers.length === store.users.length) {
+        res.status(404).json({ error: 'User account not found.' });
+        return;
+      }
+      store.users = nextUsers;
+      writeAuthStore(store);
+      revokeSessionsForAccount(id);
+      res.json({ ok: true });
+    },
+  );
+
+  // 13. Server-Side Workspace Persistence (Replaces Firestore!)
+  app.get('/api/workspace', requireAuth(), (_req: AuthedRequest, res: Response) => {
+    const state = readWorkspaceStore();
+    res.json({ workspace: state });
+  });
+
+  app.put('/api/workspace', requireAuth(), (req: AuthedRequest, res: Response) => {
+    const body = req.body as { workspace?: WorkspaceState };
+    if (
+      !body ||
+      !body.workspace ||
+      !Array.isArray(body.workspace.branches) ||
+      !Array.isArray(body.workspace.products)
+    ) {
+      res.status(400).json({ error: 'Invalid workspace payload.' });
+      return;
+    }
+    writeWorkspaceStore(body.workspace);
+    res.json({ ok: true, savedAt: new Date().toISOString() });
+  });
+
+  // Frontend Vite Dev Middleware or Static Production Serving
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req: Request, res: Response) => {
+      res.sendFile(path.resolve(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`StockOS server listening on http://localhost:${PORT}`);
+  });
+}
+
+void startServer();

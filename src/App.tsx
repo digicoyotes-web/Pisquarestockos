@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   BarChart3,
@@ -8,11 +8,11 @@ import {
   CheckCircle2,
   ChevronDown,
   ClipboardCheck,
-  Cloud,
+  Clock,
   FileSpreadsheet,
   Home,
+  KeyRound,
   Loader2,
-  LogIn,
   LogOut,
   Menu,
   Package,
@@ -23,24 +23,27 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import {
-  auth,
-  googleProvider,
-  onAuthStateChanged,
-  signInWithPopup,
-  signOut,
-  type User as FirebaseUser,
-} from './firebase';
-import type { NavSection, ReplenishmentOrder, WorkspaceState } from './domain/types';
+import type { NavSection, ReplenishmentOrder, WorkspaceState, WorkspaceUser } from './domain/types';
 import { createSeedWorkspace } from './domain/seedData';
 import { filterStateForUser } from './domain/inventoryEngine';
 import { getPermissions, ROLE_PERMISSION_MATRIX } from './domain/permissions';
 import {
-  loadLocalWorkspace,
-  saveLocalWorkspace,
-  syncWorkspaceToFirestore,
-} from './services/workspaceSync';
+  evaluatePasswordStatus,
+  type AuthAccountSummary,
+} from './domain/authPolicy';
+import { loadLocalWorkspace, saveLocalWorkspace } from './services/workspaceSync';
+import {
+  ApiAuthError,
+  fetchAuthStatus,
+  fetchServerWorkspace,
+  logoutSession,
+  saveServerWorkspace,
+  type AuthSessionResponse,
+  type AuthStatusResponse,
+} from './services/authClient';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { AuthPortal } from './components/AuthPortal';
+import { ChangePasswordModal } from './components/ChangePasswordModal';
 import { NewOrderModal } from './components/NewOrderModal';
 import { PrintableDocumentModal, type PrintableDocType } from './components/PrintableDocumentModal';
 import { DashboardView } from './views/DashboardView';
@@ -103,49 +106,73 @@ function IsometricCubeBrandMark() {
       aria-hidden="true"
       className="shrink-0"
     >
-      {/* Top facet */}
       <path d="M16 3L27.5 9.5L16 16L4.5 9.5L16 3Z" fill="#7C7BFF" />
-      {/* Left facet */}
       <path d="M4.5 9.5L16 16V29L4.5 22.5V9.5Z" fill="#5B5CE6" />
-      {/* Right facet */}
       <path d="M27.5 9.5L16 16V29L27.5 22.5V9.5Z" fill="#A5A6FF" />
-      {/* Crisp isometric fold lines */}
       <path d="M16 16L16 29" stroke="#FFFFFF" strokeOpacity="0.45" strokeWidth="1" />
       <path d="M4.5 9.5L16 16L27.5 9.5" stroke="#FFFFFF" strokeOpacity="0.5" strokeWidth="1" />
-      {/* Subtle geometric line accent on right face */}
       <path d="M21.5 16.5L21.5 25.5" stroke="#FFFFFF" strokeOpacity="0.4" strokeWidth="1.2" />
     </svg>
   );
 }
 
 function StockOSWorkspace() {
+  // Auth state held strictly in React memory (never localStorage/sessionStorage)
+  const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
+  const [authToken, setAuthToken] = useState<string | null>(null);
+  const [authAccount, setAuthAccount] = useState<AuthAccountSummary | null>(null);
+  const [pendingRotation, setPendingRotation] = useState<{
+    token: string;
+    user: AuthAccountSummary;
+    reason?: 'expired' | 'forced';
+  } | null>(null);
+  const [changePwOpen, setChangePwOpen] = useState(false);
+  const [clockTick, setClockTick] = useState(() => Date.now());
+
   const [fullState, setFullState] = useState<WorkspaceState>(
     () => loadLocalWorkspace() ?? createSeedWorkspace(),
   );
-  const [activeUserId, setActiveUserId] = useState<string>('usr-admin');
   const [activeNav, setActiveNav] = useState<NavSection>('dashboard');
   const [globalSearch, setGlobalSearch] = useState('');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
-  const [rolePickerOpen, setRolePickerOpen] = useState(false);
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const [newOrderOpen, setNewOrderOpen] = useState(false);
   const [printTarget, setPrintTarget] = useState<{
     order: ReplenishmentOrder;
     docType: PrintableDocType;
   } | null>(null);
   const [toast, setToast] = useState<ToastMessage | null>(null);
-  const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
-  const [syncingCloud, setSyncingCloud] = useState(false);
-  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
-  useEffect(() => {
-    const unsub = onAuthStateChanged(auth, (u) => {
-      setFirebaseUser(u);
-    });
-    return unsub;
+  const refreshStatus = useCallback(async () => {
+    try {
+      const status = await fetchAuthStatus();
+      setAuthStatus(status);
+    } catch {
+      setAuthStatus({
+        ownerConfigured: false,
+        envOwnerManaged: false,
+        userCount: 0,
+        userPasswordMaxAgeHours: 24,
+      });
+    }
   }, []);
+
+  useEffect(() => {
+    void refreshStatus();
+  }, [refreshStatus]);
+
+  // Re-check auth status when returning from Settings -> Secrets so Setup auto-switches to Sign In
+  useEffect(() => {
+    if (authToken) return;
+    const onFocus = () => {
+      void refreshStatus();
+    };
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [authToken, refreshStatus]);
 
   useEffect(() => {
     saveLocalWorkspace(fullState);
@@ -156,6 +183,26 @@ function StockOSWorkspace() {
     const t = window.setTimeout(() => setToast(null), 4200);
     return () => window.clearTimeout(t);
   }, [toast]);
+
+  // Live 60-second clock to enforce User 24-hour password expiry even during active sessions
+  useEffect(() => {
+    const interval = window.setInterval(() => {
+      setClockTick(Date.now());
+    }, 60_000);
+    return () => window.clearInterval(interval);
+  }, []);
+
+  useEffect(() => {
+    if (!authAccount || !authToken || authAccount.accountType === 'OWNER') return;
+    const status = evaluatePasswordStatus(authAccount, clockTick);
+    if (status.mustChange) {
+      setPendingRotation({
+        token: authToken,
+        user: authAccount,
+        reason: status.expired ? 'expired' : 'forced',
+      });
+    }
+  }, [authAccount, authToken, clockTick]);
 
   // Wire Cmd+K / Ctrl+K shortcut to focus workspace search
   useEffect(() => {
@@ -169,10 +216,76 @@ function StockOSWorkspace() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  const currentUser = useMemo(
-    () => fullState.users.find((u) => u.id === activeUserId) ?? fullState.users[0],
-    [fullState.users, activeUserId],
-  );
+  const showToast = (text: string, tone: ToastMessage['tone'] = 'success') => {
+    setToast({ text, tone });
+  };
+
+  const handleAuthenticated = async (session: AuthSessionResponse) => {
+    setAuthToken(session.token);
+    setAuthAccount(session.user);
+    setClockTick(Date.now());
+
+    if (session.requiresPasswordChange || session.scope === 'password_change') {
+      setPendingRotation({
+        token: session.token,
+        user: session.user,
+        reason: session.reason ?? 'expired',
+      });
+      return;
+    }
+
+    setPendingRotation(null);
+    setActiveNav('dashboard');
+    void refreshStatus();
+
+    // Load server-persisted workspace state if present
+    try {
+      const { workspace } = await fetchServerWorkspace(session.token);
+      if (workspace) {
+        setFullState(workspace);
+      }
+    } catch {
+      // Fall back cleanly to local workspace state
+    }
+
+    showToast(
+      session.user.accountType === 'OWNER'
+        ? `Signed in as Owner (${session.user.username}).`
+        : `Signed in as ${session.user.name} · Password valid for 24 hours.`,
+      'success',
+    );
+  };
+
+  const handleSignOut = async () => {
+    const tok = authToken || pendingRotation?.token || null;
+    try {
+      await logoutSession(tok);
+    } catch {
+      // Ignore network errors on logout
+    }
+    setAuthToken(null);
+    setAuthAccount(null);
+    setPendingRotation(null);
+    setAccountMenuOpen(false);
+    setChangePwOpen(false);
+    setToast(null);
+    void refreshStatus();
+  };
+
+  // Map logged-in auth account into WorkspaceUser permissions & branch scope
+  const currentUser: WorkspaceUser = useMemo(() => {
+    if (!authAccount) {
+      return fullState.users[0];
+    }
+    return {
+      id: authAccount.id,
+      name: authAccount.name,
+      email: authAccount.email,
+      role: authAccount.role,
+      branchId: authAccount.branchId,
+      active: authAccount.active,
+    };
+  }, [authAccount, fullState.users]);
 
   const perms = getPermissions(currentUser.role);
   const scopedState = useMemo(
@@ -186,91 +299,52 @@ function StockOSWorkspace() {
     }
   }, [perms.visibleNav, activeNav]);
 
-  const visibleNavItems = NAV_ITEMS.filter((item) => perms.visibleNav.includes(item.id));
-  const unreadNotifs = scopedState.notifications.filter((n) => !n.read);
-  const currentNavMeta = NAV_ITEMS.find((i) => i.id === activeNav);
-
-  const showToast = (text: string, tone: ToastMessage['tone'] = 'success') => {
-    setToast({ text, tone });
-  };
-
   const handleUpdateState = (next: WorkspaceState, message: string) => {
     setFullState(next);
     showToast(message, 'success');
-    if (firebaseUser) {
-      void syncWorkspaceToFirestore(next)
-        .then(() => {
-          setLastSyncedAt(
-            new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }),
-          );
-        })
-        .catch(() => {
-          // Structured error logged in workspaceSync; local workspace remains saved
-        });
-    }
-  };
-
-  const handleGoogleSignIn = async () => {
-    try {
-      const cred = await signInWithPopup(auth, googleProvider);
-      if (cred.user) {
-        setSyncingCloud(true);
-        try {
-          await syncWorkspaceToFirestore(fullState);
-          setLastSyncedAt(
-            new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }),
-          );
-          showToast(`Signed in as ${cred.user.email} and synced workspace to cloud.`, 'success');
-        } catch {
-          showToast(
-            `Signed in as ${cred.user.email}. Changes are saved locally and ready to retry cloud sync.`,
-            'warning',
-          );
+    if (authToken && !pendingRotation) {
+      void saveServerWorkspace(authToken, next).catch((err) => {
+        if (err instanceof ApiAuthError && err.code === 'PASSWORD_EXPIRED' && authAccount) {
+          setPendingRotation({
+            token: authToken,
+            user: authAccount,
+            reason: 'expired',
+          });
         }
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '';
-      if (!msg.includes('popup-closed-by-user')) {
-        showToast('Sign-in did not complete. Please try again.', 'warning');
-      }
-    } finally {
-      setSyncingCloud(false);
+      });
     }
   };
 
-  const handleCloudSync = async () => {
-    if (!firebaseUser) return;
-    setSyncingCloud(true);
-    try {
-      await syncWorkspaceToFirestore(fullState);
-      setLastSyncedAt(
-        new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }),
-      );
-      showToast('Workspace synchronized with Cloud Firestore.', 'success');
-    } catch {
-      showToast('Unable to complete cloud sync right now. Local changes remain safe.', 'warning');
-    } finally {
-      setSyncingCloud(false);
-    }
-  };
+  // Loading auth status before rendering portal
+  if (!authStatus) {
+    return (
+      <div className="min-h-screen bg-[#F5F6FA] flex items-center justify-center">
+        <div className="flex items-center gap-2.5 text-sm text-slate-500">
+          <Loader2 className="w-4 h-4 animate-spin text-indigo-600" />
+          <span>Loading StockOS...</span>
+        </div>
+      </div>
+    );
+  }
 
-  const handleSignOut = async () => {
-    await signOut(auth);
-    setLastSyncedAt(null);
-    showToast('Signed out of cloud account. Local workspace remains active.', 'info');
-  };
+  // Gate behind Owner/User login or mandatory 1-day password change
+  if (!authToken || !authAccount || pendingRotation) {
+    return (
+      <AuthPortal
+        authStatus={authStatus}
+        pendingRotation={pendingRotation}
+        onAuthenticated={(sess) => void handleAuthenticated(sess)}
+        onCancelRotation={() => void handleSignOut()}
+        onRefreshStatus={refreshStatus}
+      />
+    );
+  }
 
-  const handleSwitchUser = (userId: string) => {
-    setActiveUserId(userId);
-    setRolePickerOpen(false);
-    const target = fullState.users.find((u) => u.id === userId);
-    if (target) {
-      showToast(
-        `Switched workspace view to ${target.name} · ${ROLE_PERMISSION_MATRIX[target.role].label}`,
-        'info',
-      );
-    }
-  };
+  const visibleNavItems = NAV_ITEMS.filter((item) => perms.visibleNav.includes(item.id));
+  const unreadNotifs = scopedState.notifications.filter((n) => !n.read);
+  const currentNavMeta = NAV_ITEMS.find((i) => i.id === activeNav);
+  const passwordStatus = evaluatePasswordStatus(authAccount, clockTick);
+  const isOwnerAccount = authAccount.accountType === 'OWNER';
 
   const markAllNotificationsRead = () => {
     setFullState({
@@ -328,7 +402,7 @@ function StockOSWorkspace() {
         </div>
       )}
 
-      {/* Clean Single-List Light Navigation */}
+      {/* Clean Light Navigation */}
       <nav
         className={`flex-1 overflow-y-auto py-2 space-y-1 ${collapsed ? 'px-2.5' : 'px-3.5'}`}
         aria-label="Primary Workspace Navigation"
@@ -344,7 +418,7 @@ function StockOSWorkspace() {
               onClick={() => {
                 setActiveNav(item.id);
                 setMobileMenuOpen(false);
-                setRolePickerOpen(false);
+                setAccountMenuOpen(false);
               }}
               aria-current={active ? 'page' : undefined}
               className={`w-full flex items-center ${
@@ -366,67 +440,89 @@ function StockOSWorkspace() {
         })}
       </nav>
 
-      {/* Bottom Profile & Role Perspective Card (Reference-Matched Light Popover) */}
+      {/* Bottom Authenticated Account Card */}
       <div className={`p-3.5 shrink-0 relative ${collapsed ? 'px-2.5' : ''}`}>
-        {rolePickerOpen && (
-          <div className="absolute bottom-[74px] left-3.5 right-3.5 min-w-[228px] bg-white border border-[#E6E8F0] rounded-2xl shadow-[0_16px_40px_-12px_rgba(15,23,42,0.16)] p-1.5 z-50">
-            <p className="px-2.5 py-1.5 text-[11px] font-medium text-slate-400">
-              Switch Role Perspective
-            </p>
-            <div className="space-y-0.5 max-h-60 overflow-y-auto">
-              {fullState.users.map((u) => {
-                const isSelected = u.id === currentUser.id;
-                const brCode =
-                  u.branchId === 'ALL'
-                    ? 'Org-Wide'
-                    : fullState.branches.find((b) => b.id === u.branchId)?.code;
-                return (
-                  <button
-                    key={u.id}
-                    type="button"
-                    onClick={() => handleSwitchUser(u.id)}
-                    className={`w-full text-left px-2.5 py-2 rounded-xl flex items-center justify-between gap-2 transition-colors ${
-                      isSelected
-                        ? 'bg-indigo-50/80 text-indigo-900'
-                        : 'hover:bg-slate-50 text-slate-700'
-                    }`}
-                  >
-                    <div className="min-w-0">
-                      <p className="text-xs font-semibold truncate">{u.name}</p>
-                      <p className="text-[11px] text-slate-500 truncate">
-                        {ROLE_PERMISSION_MATRIX[u.role].shortLabel} · {brCode}
-                      </p>
-                    </div>
-                    {isSelected && (
-                      <CheckCircle2 className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
-                    )}
-                  </button>
-                );
-              })}
+        {accountMenuOpen && (
+          <div className="absolute bottom-[78px] left-3.5 right-3.5 min-w-[224px] bg-white border border-[#E6E8F0] rounded-2xl shadow-[0_16px_40px_-12px_rgba(15,23,42,0.16)] p-2 z-50 space-y-1.5">
+            <div className="px-2.5 py-2 border-b border-[#F0F1F6]">
+              <p className="text-xs font-semibold text-slate-900 truncate">{authAccount.name}</p>
+              <p className="text-[11px] font-mono text-slate-400 truncate">
+                @{authAccount.username}
+              </p>
+              <div className="mt-1.5 inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-600">
+                {isOwnerAccount ? (
+                  <>
+                    <ShieldCheck className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                    <span>Permanent Owner Login</span>
+                  </>
+                ) : (
+                  <>
+                    <Clock className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                    <span>{passwordStatus.label}</span>
+                  </>
+                )}
+              </div>
             </div>
+
+            {!isOwnerAccount && (
+              <button
+                type="button"
+                onClick={() => {
+                  setAccountMenuOpen(false);
+                  setChangePwOpen(true);
+                }}
+                className="w-full text-left px-2.5 py-2 rounded-xl text-xs font-medium text-slate-700 hover:bg-slate-50 flex items-center gap-2"
+              >
+                <KeyRound className="w-3.5 h-3.5 text-indigo-600" />
+                Change Password
+              </button>
+            )}
+
+            {isOwnerAccount && (
+              <button
+                type="button"
+                onClick={() => {
+                  setAccountMenuOpen(false);
+                  setActiveNav('users');
+                }}
+                className="w-full text-left px-2.5 py-2 rounded-xl text-xs font-medium text-slate-700 hover:bg-slate-50 flex items-center gap-2"
+              >
+                <Users className="w-3.5 h-3.5 text-indigo-600" />
+                Manage User Logins
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => void handleSignOut()}
+              className="w-full text-left px-2.5 py-2 rounded-xl text-xs font-medium text-rose-600 hover:bg-rose-50 flex items-center gap-2"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              Sign Out
+            </button>
           </div>
         )}
 
         <button
           type="button"
-          onClick={() => setRolePickerOpen((o) => !o)}
-          aria-expanded={rolePickerOpen}
-          aria-label="Switch active role perspective"
+          onClick={() => setAccountMenuOpen((o) => !o)}
+          aria-expanded={accountMenuOpen}
+          aria-label="Account menu"
           className={`w-full flex items-center ${
             collapsed ? 'justify-center p-2' : 'justify-between gap-2.5 px-3 py-2.5'
           } bg-white border border-[#E7E9F2] rounded-xl shadow-[0_2px_6px_rgba(15,23,42,0.03)] hover:border-indigo-200 transition-colors text-left`}
         >
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="w-8 h-8 rounded-full bg-indigo-100 text-indigo-700 font-display font-bold text-xs flex items-center justify-center shrink-0">
-              {getInitials(currentUser.name)}
+              {getInitials(authAccount.name)}
             </div>
             {!collapsed && (
               <div className="min-w-0">
                 <p className="text-[12.5px] font-semibold text-slate-900 truncate leading-tight">
-                  {currentUser.name}
+                  {authAccount.name}
                 </p>
                 <p className="text-[11px] text-slate-400 truncate mt-0.5">
-                  {ROLE_PERMISSION_MATRIX[currentUser.role].shortLabel}
+                  {isOwnerAccount ? 'Owner · Permanent' : ROLE_PERMISSION_MATRIX[authAccount.role].shortLabel}
                 </p>
               </div>
             )}
@@ -434,7 +530,7 @@ function StockOSWorkspace() {
           {!collapsed && (
             <ChevronDown
               className={`w-4 h-4 text-slate-400 shrink-0 transition-transform ${
-                rolePickerOpen ? 'rotate-180' : ''
+                accountMenuOpen ? 'rotate-180' : ''
               }`}
             />
           )}
@@ -485,9 +581,9 @@ function StockOSWorkspace() {
             </button>
             {activeNav === 'dashboard' ? (
               <h1 className="font-display font-semibold text-lg sm:text-[21px] tracking-tight text-slate-900 truncate">
-                <span className="sm:hidden">Hey {getFirstName(currentUser.name)}!</span>
+                <span className="sm:hidden">Hey {getFirstName(authAccount.name)}!</span>
                 <span className="hidden sm:inline">
-                  Hey {getFirstName(currentUser.name)}, welcome back!
+                  Hey {getFirstName(authAccount.name)}, welcome back!
                 </span>
               </h1>
             ) : (
@@ -505,9 +601,9 @@ function StockOSWorkspace() {
             )}
           </div>
 
-          {/* Search + Bell + Cloud Sync / Avatar */}
+          {/* Search + Bell + Session Policy & Sign Out */}
           <div className="flex items-center gap-2.5 sm:gap-3 shrink-0">
-            <div className="relative hidden md:block w-64 lg:w-72">
+            <div className="relative hidden md:block w-60 lg:w-72">
               <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 ref={searchInputRef}
@@ -593,59 +689,28 @@ function StockOSWorkspace() {
               )}
             </div>
 
-            {/* Cloud Sync + User Avatar */}
-            {firebaseUser ? (
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={handleCloudSync}
-                  disabled={syncingCloud}
-                  title={lastSyncedAt ? `Last synced at ${lastSyncedAt}` : 'Sync workspace to cloud'}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-[#E7E9F2] rounded-xl hover:border-indigo-200 hover:text-indigo-700 transition-colors whitespace-nowrap disabled:opacity-60"
-                >
-                  {syncingCloud ? (
-                    <Loader2 className="w-3.5 h-3.5 text-indigo-600 animate-spin" />
-                  ) : (
-                    <Cloud className="w-3.5 h-3.5 text-indigo-600" />
-                  )}
-                  <span className="hidden sm:inline">
-                    {syncingCloud ? 'Syncing' : lastSyncedAt ? `Synced ${lastSyncedAt}` : 'Sync'}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  onClick={handleSignOut}
-                  aria-label="Sign out of Google account"
-                  title={`Signed in as ${firebaseUser.email ?? 'Google Account'} — Click to sign out`}
-                  className="w-10 h-10 rounded-full bg-indigo-600 text-white font-display font-bold text-xs flex items-center justify-center ring-2 ring-white shadow-sm hover:bg-indigo-700 transition-colors shrink-0"
-                >
-                  {firebaseUser.photoURL ? (
-                    <img
-                      src={firebaseUser.photoURL}
-                      alt={firebaseUser.displayName ?? 'User avatar'}
-                      referrerPolicy="no-referrer"
-                      className="w-full h-full rounded-full object-cover"
-                    />
-                  ) : (
-                    <LogOut className="w-4 h-4" />
-                  )}
-                </button>
-              </div>
-            ) : (
+            {/* Password Expiry / Change Control for Users */}
+            {!isOwnerAccount && (
               <button
                 type="button"
-                onClick={handleGoogleSignIn}
-                disabled={syncingCloud}
-                className="inline-flex items-center gap-2 px-3.5 py-2.5 text-xs font-semibold text-white bg-indigo-600 rounded-xl hover:bg-indigo-700 transition-colors whitespace-nowrap shadow-[0_2px_8px_rgba(79,70,229,0.22)]"
+                onClick={() => setChangePwOpen(true)}
+                title="Change your password to renew the 24-hour validity window"
+                className="hidden sm:inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-[#E7E9F2] rounded-xl hover:border-indigo-200 hover:text-indigo-700 transition-colors whitespace-nowrap"
               >
-                {syncingCloud ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <LogIn className="w-3.5 h-3.5" />
-                )}
-                <span>Sign In</span>
+                <Clock className="w-3.5 h-3.5 text-amber-600" />
+                <span>{passwordStatus.label}</span>
               </button>
             )}
+
+            <button
+              type="button"
+              onClick={() => void handleSignOut()}
+              aria-label="Sign out"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-semibold text-slate-700 bg-white border border-[#E7E9F2] rounded-xl hover:border-rose-200 hover:text-rose-600 transition-colors whitespace-nowrap"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Sign Out</span>
+            </button>
           </div>
         </header>
 
@@ -778,8 +843,10 @@ function StockOSWorkspace() {
             <UsersRolesView
               state={fullState}
               currentUser={currentUser}
+              authToken={authToken}
+              isOwnerAccount={isOwnerAccount}
               onUpdateState={handleUpdateState}
-              onSwitchUser={handleSwitchUser}
+              onNotify={showToast}
             />
           )}
           {activeNav === 'audit' && <AuditView state={fullState} globalSearch={globalSearch} />}
@@ -807,6 +874,21 @@ function StockOSWorkspace() {
           branches={fullState.branches}
           products={fullState.products}
           onClose={() => setPrintTarget(null)}
+        />
+      )}
+
+      {changePwOpen && !isOwnerAccount && (
+        <ChangePasswordModal
+          token={authToken}
+          username={authAccount.username}
+          onClose={() => setChangePwOpen(false)}
+          onRotated={(session) => {
+            setAuthToken(session.token);
+            setAuthAccount(session.user);
+            setClockTick(Date.now());
+            setChangePwOpen(false);
+            showToast('Password updated. Your new password is valid for 24 hours.', 'success');
+          }}
         />
       )}
     </div>
