@@ -374,7 +374,7 @@ async function startServer(): Promise<void> {
     res.status(204).end();
   });
 
-  // 1. Auth Status — tells login screen whether permanent Owner credentials are set up
+  // 1. Auth Status — tells login screen active policy & staff account count
   app.get('/api/auth/status', (_req: Request, res: Response) => {
     const envOwner = getEnvOwnerConfig();
     const store = readAuthStore();
@@ -387,67 +387,7 @@ async function startServer(): Promise<void> {
     });
   });
 
-  // 2. First-Run Permanent Owner Setup (one-time bootstrap locked once claimed or env-configured)
-  app.post('/api/auth/setup-owner', (req: Request, res: Response) => {
-    const envOwner = getEnvOwnerConfig();
-    const store = readAuthStore();
-    if (envOwner || store.owner) {
-      res.status(409).json({
-        error: 'Permanent Owner credentials have already been configured.',
-      });
-      return;
-    }
-
-    const body = req.body as Record<string, unknown>;
-    const rawUsername = typeof body.username === 'string' ? body.username : '';
-    const rawName = typeof body.name === 'string' ? body.name.trim() : '';
-    const rawPassword = typeof body.password === 'string' ? body.password : '';
-
-    const userErr = validateUsername(rawUsername);
-    if (userErr) {
-      res.status(400).json({ error: userErr });
-      return;
-    }
-    const pwErr = validatePasswordStrength(rawPassword);
-    if (pwErr) {
-      res.status(400).json({ error: pwErr });
-      return;
-    }
-
-    const username = normalizeUsername(rawUsername);
-    const name = rawName.length >= 2 && rawName.length <= 80 ? rawName : 'Workspace Owner';
-    const { salt, hash } = hashPassword(rawPassword);
-    const nowIso = new Date().toISOString();
-
-    const ownerRecord: StoredAuthAccount = {
-      id: 'owner-primary',
-      username,
-      name,
-      email: `${username}@pisquare-ops.in`,
-      accountType: 'OWNER',
-      role: 'SUPER_ADMIN',
-      branchId: 'ALL',
-      active: true,
-      passwordSalt: salt,
-      passwordHash: hash,
-      passwordUpdatedAt: nowIso,
-      forcePasswordChange: false,
-      createdAt: nowIso,
-    };
-
-    store.owner = ownerRecord;
-    writeAuthStore(store);
-
-    const token = issueSessionToken(ownerRecord.id, 'OWNER', 'full');
-    res.status(201).json({
-      token,
-      scope: 'full',
-      requiresPasswordChange: false,
-      user: toSummary(ownerRecord),
-    });
-  });
-
-  // 3. Unified Login for Owner (permanent password) and Users (1-day password rotation)
+  // 2. Unified Login for Owner (permanent password) and Users (1-day password rotation)
   app.post('/api/auth/login', (req: Request, res: Response) => {
     const ip = req.ip || 'local';
     if (isLoginRateLimited(ip)) {

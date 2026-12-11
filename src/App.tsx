@@ -122,7 +122,12 @@ function IsometricCubeBrandMark() {
 
 function StockOSWorkspace() {
   // Auth state held strictly in React memory (never localStorage/sessionStorage)
-  const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
+  const [authStatus, setAuthStatus] = useState<AuthStatusResponse>({
+    ownerConfigured: true,
+    envOwnerManaged: true,
+    userCount: 0,
+    userPasswordMaxAgeHours: 24,
+  });
   const [authToken, setAuthToken] = useState<string | null>(null);
   const [authAccount, setAuthAccount] = useState<AuthAccountSummary | null>(null);
   const [pendingRotation, setPendingRotation] = useState<{
@@ -348,7 +353,6 @@ function StockOSWorkspace() {
         pendingRotation={pendingRotation}
         onAuthenticated={(sess) => void handleAuthenticated(sess)}
         onCancelRotation={() => void handleSignOut()}
-        onRefreshStatus={refreshStatus}
       />
     );
   }

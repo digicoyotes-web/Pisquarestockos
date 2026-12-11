@@ -78,17 +78,6 @@ export function fetchAuthStatus(): Promise<AuthStatusResponse> {
   return apiRequest<AuthStatusResponse>('/api/auth/status');
 }
 
-export function setupOwnerAccount(payload: {
-  name: string;
-  username: string;
-  password: string;
-}): Promise<AuthSessionResponse> {
-  return apiRequest<AuthSessionResponse>('/api/auth/setup-owner', {
-    method: 'POST',
-    body: JSON.stringify(payload),
-  });
-}
-
 export function loginWithCredentials(payload: {
   username: string;
   password: string;
