@@ -55,6 +55,7 @@ async function apiRequest<T>(
   const doFetch = () =>
     fetch(url, {
       ...options,
+      credentials: 'same-origin',
       headers: {
         ...headers,
         ...(options.headers as Record<string, string> | undefined),
@@ -67,17 +68,26 @@ async function apiRequest<T>(
     res = await doFetch();
   }
 
-  const data = (await res.json().catch(() => ({}))) as {
-    error?: string;
-    code?: string;
-  };
+  const contentType = res.headers.get('content-type') || '';
+  const isJson = contentType.includes('application/json');
+  const data = isJson
+    ? ((await res.json().catch(() => ({}))) as { error?: string; code?: string })
+    : {};
 
   if (!res.ok) {
+    const target = res.url || url;
     const fallbackMessage =
       res.status === 404
-        ? 'Backend authentication service is not active on this preview URL (404). Reload the Development preview or republish the Shared App to start the server.'
+        ? `Backend route not found (404) at ${target}. Make sure you are on the Development preview URL and reload the page.`
         : `Request failed (${res.status})`;
     throw new ApiAuthError(data.error || fallbackMessage, res.status, data.code);
+  }
+
+  if (!isJson) {
+    throw new ApiAuthError(
+      'Preview session expired or returned HTML instead of API JSON. Please reload the page and try again.',
+      502,
+    );
   }
   return data as T;
 }
