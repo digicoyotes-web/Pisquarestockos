@@ -863,6 +863,11 @@ function StockOSWorkspace() {
               authToken={authToken}
               isOwnerAccount={isOwnerAccount}
               onUpdateState={handleUpdateState}
+              onOwnerSessionUpdated={(session) => {
+                setAuthToken(session.token);
+                setAuthAccount(session.user);
+                setClockTick(Date.now());
+              }}
               onNotify={showToast}
             />
           )}

@@ -212,14 +212,55 @@ function buildEnvOwnerSummary(username: string): AuthAccountSummary {
   };
 }
 
-function resolveAccountSummary(accountId: string): AuthAccountSummary | null {
-  const envOwner = getEnvOwnerConfig();
-  if (envOwner && accountId === 'owner-primary') {
-    return buildEnvOwnerSummary(envOwner.username);
+function getActiveOwnerSummary(store: AuthStoreData): AuthAccountSummary | null {
+  if (store.owner) {
+    return toSummary(store.owner);
   }
+  const envOwner = getEnvOwnerConfig();
+  return envOwner ? buildEnvOwnerSummary(envOwner.username) : null;
+}
+
+function verifyActiveOwnerCredentials(
+  store: AuthStoreData,
+  candidateUsername: string,
+  candidatePassword: string,
+): { matchedUsername: boolean; valid: boolean; summary: AuthAccountSummary | null } {
+  if (store.owner) {
+    const matchedUsername = candidateUsername === store.owner.username;
+    if (!matchedUsername) {
+      return { matchedUsername: false, valid: false, summary: null };
+    }
+    const valid = verifyScryptPassword(
+      candidatePassword,
+      store.owner.passwordSalt,
+      store.owner.passwordHash,
+    );
+    return { matchedUsername: true, valid, summary: valid ? toSummary(store.owner) : null };
+  }
+  const envOwner = getEnvOwnerConfig();
+  if (!envOwner) {
+    return { matchedUsername: false, valid: false, summary: null };
+  }
+  const matchedUsername = candidateUsername === envOwner.username;
+  if (!matchedUsername) {
+    return { matchedUsername: false, valid: false, summary: null };
+  }
+  const valid = verifyPlainConstantTime(candidatePassword, envOwner.password);
+  return {
+    matchedUsername: true,
+    valid,
+    summary: valid ? buildEnvOwnerSummary(envOwner.username) : null,
+  };
+}
+
+function resolveAccountSummary(accountId: string): AuthAccountSummary | null {
   const store = readAuthStore();
   if (store.owner && store.owner.id === accountId) {
     return toSummary(store.owner);
+  }
+  const envOwner = getEnvOwnerConfig();
+  if (!store.owner && envOwner && accountId === 'owner-primary') {
+    return buildEnvOwnerSummary(envOwner.username);
   }
   const user = store.users.find((u) => u.id === accountId);
   return user ? toSummary(user) : null;
@@ -405,42 +446,23 @@ async function startServer(): Promise<void> {
     }
 
     const username = normalizeUsername(rawUsername);
-    const envOwner = getEnvOwnerConfig();
     const store = readAuthStore();
 
-    // Check permanent Owner first (env credentials always take precedence)
-    if (envOwner) {
-      if (username === envOwner.username) {
-        if (!verifyPlainConstantTime(rawPassword, envOwner.password)) {
-          recordFailedLogin(ip);
-          res.status(401).json({ error: 'Invalid username or password.' });
-          return;
-        }
-        clearLoginAttempts(ip);
-        const ownerSummary = buildEnvOwnerSummary(envOwner.username);
-        const token = issueSessionToken(ownerSummary.id, 'OWNER', 'full');
-        res.json({
-          token,
-          scope: 'full',
-          requiresPasswordChange: false,
-          user: ownerSummary,
-        });
-        return;
-      }
-    } else if (store.owner && username === store.owner.username) {
-      if (!verifyScryptPassword(rawPassword, store.owner.passwordSalt, store.owner.passwordHash)) {
+    // Check permanent Owner first (custom store.owner overrides initial env bootstrap when set)
+    const ownerCheck = verifyActiveOwnerCredentials(store, username, rawPassword);
+    if (ownerCheck.matchedUsername) {
+      if (!ownerCheck.valid || !ownerCheck.summary) {
         recordFailedLogin(ip);
         res.status(401).json({ error: 'Invalid username or password.' });
         return;
       }
       clearLoginAttempts(ip);
-      const ownerSummary = toSummary(store.owner);
-      const token = issueSessionToken(ownerSummary.id, 'OWNER', 'full');
+      const token = issueSessionToken(ownerCheck.summary.id, 'OWNER', 'full');
       res.json({
         token,
         scope: 'full',
         requiresPasswordChange: false,
-        user: ownerSummary,
+        user: ownerCheck.summary,
       });
       return;
     }
@@ -579,15 +601,183 @@ async function startServer(): Promise<void> {
     });
   });
 
+  // 6b. Update Permanent Owner Username & Password (verifies current Owner password or Owner Bearer token)
+  app.post('/api/auth/owner-credentials', (req: Request, res: Response) => {
+    const ip = req.ip || 'local';
+    if (isLoginRateLimited(ip)) {
+      res.status(429).json({ error: 'Too many failed attempts. Please wait a few minutes.' });
+      return;
+    }
+
+    const body = req.body as Record<string, unknown>;
+    const rawCurrentUsername =
+      typeof body.currentUsername === 'string' ? body.currentUsername : '';
+    const currentPassword =
+      typeof body.currentPassword === 'string' ? body.currentPassword : '';
+    const rawNewUsername = typeof body.newUsername === 'string' ? body.newUsername : '';
+    const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
+
+    const store = readAuthStore();
+    const activeOwner = getActiveOwnerSummary(store);
+    if (!activeOwner) {
+      res.status(400).json({ error: 'Owner account is not configured on this server.' });
+      return;
+    }
+
+    // Allow authenticated Owner session OR explicit currentUsername + currentPassword verification
+    const token = extractBearer(req);
+    const session = token ? verifySessionToken(token) : null;
+    const isOwnerSession = Boolean(session && session.accountType === 'OWNER' && session.scope === 'full');
+    const candidateUsername = isOwnerSession
+      ? activeOwner.username
+      : normalizeUsername(rawCurrentUsername);
+
+    if (!candidateUsername || !currentPassword) {
+      res.status(400).json({ error: 'Enter your current Owner username and password.' });
+      return;
+    }
+
+    const ownerCheck = verifyActiveOwnerCredentials(store, candidateUsername, currentPassword);
+    if (!ownerCheck.matchedUsername || !ownerCheck.valid) {
+      recordFailedLogin(ip);
+      res.status(401).json({ error: 'Current Owner username or password is incorrect.' });
+      return;
+    }
+
+    const nextUsername = rawNewUsername.trim()
+      ? normalizeUsername(rawNewUsername)
+      : activeOwner.username;
+    if (rawNewUsername.trim()) {
+      const userErr = validateUsername(nextUsername);
+      if (userErr) {
+        res.status(400).json({ error: userErr });
+        return;
+      }
+    }
+
+    if (store.users.some((u) => u.username === nextUsername)) {
+      res.status(409).json({ error: `Username "${nextUsername}" belongs to a staff user account.` });
+      return;
+    }
+
+    const pwErr = validatePasswordStrength(newPassword);
+    if (pwErr) {
+      res.status(400).json({ error: pwErr });
+      return;
+    }
+
+    clearLoginAttempts(ip);
+    const { salt, hash } = hashPassword(newPassword);
+    const nowIso = new Date().toISOString();
+    const emailLocal = nextUsername.replace(/[^a-z0-9._-]/g, '.') || 'owner';
+
+    const updatedOwner: StoredAuthAccount = {
+      id: store.owner?.id ?? 'owner-primary',
+      username: nextUsername,
+      name: store.owner?.name ?? 'Workspace Owner',
+      email: `${emailLocal}@pisquare-ops.in`,
+      accountType: 'OWNER',
+      role: 'SUPER_ADMIN',
+      branchId: 'ALL',
+      active: true,
+      passwordSalt: salt,
+      passwordHash: hash,
+      passwordUpdatedAt: nowIso,
+      forcePasswordChange: false,
+      createdAt: store.owner?.createdAt ?? nowIso,
+    };
+
+    store.owner = updatedOwner;
+    writeAuthStore(store);
+    revokeSessionsForAccount(updatedOwner.id);
+
+    const summary = toSummary(updatedOwner);
+    const newToken = issueSessionToken(summary.id, 'OWNER', 'full');
+
+    res.json({
+      token: newToken,
+      scope: 'full',
+      requiresPasswordChange: false,
+      user: summary,
+    });
+  });
+
+  // 6c. Direct Staff User 24-Hour Password Update from Sign-In Screen
+  app.post('/api/auth/rotate-credentials', (req: Request, res: Response) => {
+    const ip = req.ip || 'local';
+    if (isLoginRateLimited(ip)) {
+      res.status(429).json({ error: 'Too many failed attempts. Please wait a few minutes.' });
+      return;
+    }
+
+    const body = req.body as Record<string, unknown>;
+    const rawUsername = typeof body.username === 'string' ? body.username : '';
+    const currentPassword =
+      typeof body.currentPassword === 'string' ? body.currentPassword : '';
+    const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
+
+    if (!rawUsername.trim() || !currentPassword || !newPassword) {
+      res.status(400).json({ error: 'Enter username, current password, and new password.' });
+      return;
+    }
+
+    const pwErr = validatePasswordStrength(newPassword);
+    if (pwErr) {
+      res.status(400).json({ error: pwErr });
+      return;
+    }
+    if (currentPassword === newPassword) {
+      res.status(400).json({ error: 'New password must be different from your current password.' });
+      return;
+    }
+
+    const username = normalizeUsername(rawUsername);
+    const store = readAuthStore();
+    const idx = store.users.findIndex((u) => u.username === username);
+    if (idx === -1) {
+      recordFailedLogin(ip);
+      res.status(401).json({ error: 'Invalid staff username or current password.' });
+      return;
+    }
+
+    const target = store.users[idx];
+    if (!target.active) {
+      res.status(403).json({ error: 'This user account has been suspended by the Owner.' });
+      return;
+    }
+    if (!verifyScryptPassword(currentPassword, target.passwordSalt, target.passwordHash)) {
+      recordFailedLogin(ip);
+      res.status(401).json({ error: 'Invalid staff username or current password.' });
+      return;
+    }
+
+    clearLoginAttempts(ip);
+    const { salt, hash } = hashPassword(newPassword);
+    store.users[idx] = {
+      ...target,
+      passwordSalt: salt,
+      passwordHash: hash,
+      passwordUpdatedAt: new Date().toISOString(),
+      forcePasswordChange: false,
+    };
+    writeAuthStore(store);
+    revokeSessionsForAccount(target.id);
+
+    const updatedSummary = toSummary(store.users[idx]);
+    const token = issueSessionToken(updatedSummary.id, 'USER', 'full');
+
+    res.json({
+      token,
+      scope: 'full',
+      requiresPasswordChange: false,
+      user: updatedSummary,
+    });
+  });
+
   // 7. Owner User Account Directory (Owner-only)
   app.get('/api/auth/users', requireAuth(), requireOwner, (_req: AuthedRequest, res: Response) => {
-    const envOwner = getEnvOwnerConfig();
     const store = readAuthStore();
-    const ownerSummary = envOwner
-      ? buildEnvOwnerSummary(envOwner.username)
-      : store.owner
-      ? toSummary(store.owner)
-      : null;
+    const ownerSummary = getActiveOwnerSummary(store);
 
     res.json({
       owner: ownerSummary,
@@ -626,9 +816,8 @@ async function startServer(): Promise<void> {
     }
 
     const username = normalizeUsername(rawUsername);
-    const envOwner = getEnvOwnerConfig();
     const store = readAuthStore();
-    const ownerUsername = envOwner ? envOwner.username : store.owner?.username;
+    const ownerUsername = getActiveOwnerSummary(store)?.username;
 
     if (username === ownerUsername || store.users.some((u) => u.username === username)) {
       res.status(409).json({ error: `Username "${username}" is already in use.` });

@@ -124,6 +124,36 @@ export function changeUserPassword(
   );
 }
 
+export function updateOwnerCredentials(
+  payload: {
+    currentUsername?: string;
+    currentPassword: string;
+    newUsername: string;
+    newPassword: string;
+  },
+  token?: string | null,
+): Promise<AuthSessionResponse> {
+  return apiRequest<AuthSessionResponse>(
+    '/api/auth/owner-credentials',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+    token,
+  );
+}
+
+export function rotateUserCredentials(payload: {
+  username: string;
+  currentPassword: string;
+  newPassword: string;
+}): Promise<AuthSessionResponse> {
+  return apiRequest<AuthSessionResponse>('/api/auth/rotate-credentials', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
 export function fetchAuthUsers(token: string): Promise<AuthUsersResponse> {
   return apiRequest<AuthUsersResponse>('/api/auth/users', { method: 'GET' }, token);
 }

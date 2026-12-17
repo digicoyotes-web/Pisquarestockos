@@ -34,6 +34,8 @@ import {
   fetchAuthUsers,
   resetLoginUserPassword,
   toggleLoginUserActive,
+  updateOwnerCredentials,
+  type AuthSessionResponse,
 } from '../services/authClient';
 
 interface Props {
@@ -42,6 +44,7 @@ interface Props {
   authToken: string;
   isOwnerAccount: boolean;
   onUpdateState: (next: WorkspaceState, toast: string) => void;
+  onOwnerSessionUpdated: (session: AuthSessionResponse) => void;
   onNotify: (text: string, tone?: 'success' | 'info' | 'warning') => void;
 }
 
@@ -50,6 +53,7 @@ interface IssuedCredentialNotice {
   username: string;
   password: string;
   roleLabel: string;
+  isPermanent?: boolean;
   forceChangeOnFirstLogin: boolean;
 }
 
@@ -134,6 +138,7 @@ export function UsersRolesView({
   authToken,
   isOwnerAccount,
   onUpdateState,
+  onOwnerSessionUpdated,
   onNotify,
 }: Props) {
   const perms = getPermissions(currentUser.role);
@@ -166,6 +171,15 @@ export function UsersRolesView({
   const [showResetPw, setShowResetPw] = useState(true);
   const [resetForceChange, setResetForceChange] = useState(true);
   const [resetError, setResetError] = useState<string | null>(null);
+
+  // Update Permanent Owner Username & Password modal state
+  const [ownerEditOpen, setOwnerEditOpen] = useState(false);
+  const [ownerCurrentPw, setOwnerCurrentPw] = useState('');
+  const [ownerNewUsername, setOwnerNewUsername] = useState('');
+  const [ownerNewPw, setOwnerNewPw] = useState('');
+  const [ownerConfirmPw, setOwnerConfirmPw] = useState('');
+  const [showOwnerNewPw, setShowOwnerNewPw] = useState(true);
+  const [ownerEditError, setOwnerEditError] = useState<string | null>(null);
 
   const branchById = new Map(state.branches.map((b) => [b.id, b]));
 
@@ -445,6 +459,79 @@ export function UsersRolesView({
     }
   };
 
+  const openOwnerEditModal = () => {
+    const suggestedOwnerUser = (ownerAccount?.username ?? '')
+      .toLowerCase()
+      .replace(/[^a-z0-9._@-]+/g, '.')
+      .replace(/^\.+|\.+$/g, '');
+    setOwnerCurrentPw('');
+    setOwnerNewUsername(suggestedOwnerUser || 'pisquare.owner');
+    setOwnerNewPw(generateSecurePassword());
+    setOwnerConfirmPw('');
+    setShowOwnerNewPw(true);
+    setOwnerEditError(null);
+    setOwnerEditOpen(true);
+  };
+
+  const handleSaveOwnerCredentials = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setOwnerEditError(null);
+
+    if (!ownerCurrentPw) {
+      setOwnerEditError('Enter your current Owner password to verify this change.');
+      return;
+    }
+    const userErr = validateUsername(ownerNewUsername);
+    if (userErr) {
+      setOwnerEditError(userErr);
+      return;
+    }
+    const pwErr = validatePasswordStrength(ownerNewPw);
+    if (pwErr) {
+      setOwnerEditError(pwErr);
+      return;
+    }
+    if (ownerNewPw !== ownerConfirmPw) {
+      setOwnerEditError('New password and confirmation do not match.');
+      return;
+    }
+
+    const issuedPw = ownerNewPw;
+    setSubmitting(true);
+    try {
+      const session = await updateOwnerCredentials(
+        {
+          currentPassword: ownerCurrentPw,
+          newUsername: ownerNewUsername.trim(),
+          newPassword: issuedPw,
+        },
+        authToken,
+      );
+      setOwnerAccount(session.user);
+      onOwnerSessionUpdated(session);
+      setIssuedNotice({
+        name: session.user.name,
+        username: session.user.username,
+        password: issuedPw,
+        roleLabel: 'Owner · Permanent',
+        isPermanent: true,
+        forceChangeOnFirstLogin: false,
+      });
+      setCopiedNotice(false);
+      setOwnerEditOpen(false);
+      setOwnerCurrentPw('');
+      setOwnerNewPw('');
+      setOwnerConfirmPw('');
+      onNotify(`Updated permanent Owner login to "@${session.user.username}".`, 'success');
+    } catch (err) {
+      setOwnerEditError(
+        err instanceof ApiAuthError ? err.message : 'Unable to update Owner credentials.',
+      );
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
@@ -486,7 +573,9 @@ export function UsersRolesView({
             <div className="flex items-center gap-2 text-xs font-semibold text-indigo-900">
               <KeyRound className="w-4 h-4 text-indigo-600 shrink-0" />
               <span>
-                Issued 24-Hour Login for {issuedNotice.name} ({issuedNotice.roleLabel})
+                {issuedNotice.isPermanent
+                  ? `Updated Permanent Owner Login (${issuedNotice.name})`
+                  : `Issued 24-Hour Login for ${issuedNotice.name} (${issuedNotice.roleLabel})`}
               </span>
             </div>
             <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-xs text-slate-700">
@@ -503,14 +592,16 @@ export function UsersRolesView({
                 </strong>
               </span>
               <span className="text-slate-500">
-                {issuedNotice.forceChangeOnFirstLogin
+                {issuedNotice.isPermanent
+                  ? 'Permanent · Never expires'
+                  : issuedNotice.forceChangeOnFirstLogin
                   ? 'Must change on first login · 24h cycle'
                   : 'Valid for 24 hours (1 day)'}
               </span>
             </div>
             <p className="text-[11px] text-slate-500">
-              Share these credentials now—for security, the password is only hashed on the server
-              and cannot be viewed again after dismissing this banner.
+              Share or store these credentials now—for security, the password is only hashed on the
+              server and cannot be viewed again after dismissing this banner.
             </p>
           </div>
           <div className="flex items-center gap-2 shrink-0">
@@ -601,7 +692,15 @@ export function UsersRolesView({
                     </span>
                   </td>
                   {isOwnerAccount && (
-                    <td className="py-3.5 pl-4 pr-6 text-right text-slate-400">Primary Owner</td>
+                    <td className="py-3.5 pl-4 pr-6 text-right">
+                      <button
+                        type="button"
+                        onClick={openOwnerEditModal}
+                        className="px-2.5 py-1 text-[11px] font-medium text-indigo-700 bg-indigo-50 hover:bg-indigo-100 rounded-lg transition-colors whitespace-nowrap"
+                      >
+                        New Username &amp; Password
+                      </button>
+                    </td>
                   )}
                 </tr>
               )}
@@ -1075,6 +1174,163 @@ export function UsersRolesView({
                     <KeyRound className="w-3.5 h-3.5" />
                   )}
                   Save Temporary Password
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+      {/* Update Permanent Owner Username & Password Modal */}
+      {ownerEditOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/45 backdrop-blur-[2px] flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Update Owner Login"
+        >
+          <div className="surface-card rounded-2xl max-w-md w-full shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between px-6 py-4 border-b border-[#ECEEF4]">
+              <div>
+                <h2 className="text-base font-semibold text-slate-900">
+                  New Owner Username &amp; Password
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Updates your permanent Owner credentials immediately
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setOwnerEditOpen(false)}
+                aria-label="Close owner credentials modal"
+                className="p-1.5 text-slate-400 hover:text-slate-800 rounded-lg hover:bg-slate-100"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={handleSaveOwnerCredentials} className="p-6 space-y-4">
+              {ownerEditError && (
+                <div className="flex items-start gap-2 p-3 rounded-xl bg-rose-50 border border-rose-100 text-xs text-rose-700">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{ownerEditError}</span>
+                </div>
+              )}
+
+              <div>
+                <label
+                  htmlFor="owner-cur-pw"
+                  className="block text-xs font-medium text-slate-700 mb-1"
+                >
+                  Current Owner Password
+                </label>
+                <input
+                  id="owner-cur-pw"
+                  type="password"
+                  required
+                  value={ownerCurrentPw}
+                  onChange={(e) => setOwnerCurrentPw(e.target.value)}
+                  placeholder="Enter your current Owner password"
+                  className="w-full px-3.5 py-2 text-sm border border-[#E2E5F0] rounded-xl focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="owner-new-user"
+                  className="block text-xs font-medium text-slate-700 mb-1"
+                >
+                  New Permanent Username
+                </label>
+                <input
+                  id="owner-new-user"
+                  type="text"
+                  required
+                  value={ownerNewUsername}
+                  onChange={(e) => setOwnerNewUsername(e.target.value)}
+                  placeholder="e.g. pisquare.owner"
+                  className="w-full px-3.5 py-2 text-sm font-mono border border-[#E2E5F0] rounded-xl focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
+                />
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label
+                    htmlFor="owner-new-pw"
+                    className="block text-xs font-medium text-slate-700"
+                  >
+                    New Permanent Password
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const generated = generateSecurePassword();
+                      setOwnerNewPw(generated);
+                      setOwnerConfirmPw(generated);
+                      setShowOwnerNewPw(true);
+                    }}
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-indigo-600 hover:text-indigo-800"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    Generate New
+                  </button>
+                </div>
+                <div className="relative">
+                  <input
+                    id="owner-new-pw"
+                    type={showOwnerNewPw ? 'text' : 'password'}
+                    required
+                    value={ownerNewPw}
+                    onChange={(e) => setOwnerNewPw(e.target.value)}
+                    placeholder="Min. 8 chars with letters & numbers"
+                    className="w-full pl-3.5 pr-10 py-2 text-sm font-mono border border-[#E2E5F0] rounded-xl focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowOwnerNewPw((v) => !v)}
+                    aria-label={showOwnerNewPw ? 'Hide password' : 'Show password'}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
+                  >
+                    {showOwnerNewPw ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="owner-confirm-pw"
+                  className="block text-xs font-medium text-slate-700 mb-1"
+                >
+                  Confirm New Password
+                </label>
+                <input
+                  id="owner-confirm-pw"
+                  type={showOwnerNewPw ? 'text' : 'password'}
+                  required
+                  value={ownerConfirmPw}
+                  onChange={(e) => setOwnerConfirmPw(e.target.value)}
+                  placeholder="Re-enter new password"
+                  className="w-full px-3.5 py-2 text-sm font-mono border border-[#E2E5F0] rounded-xl focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
+                />
+              </div>
+
+              <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-[#ECEEF4]">
+                <button
+                  type="button"
+                  onClick={() => setOwnerEditOpen(false)}
+                  className="px-4 py-2 text-xs font-medium text-slate-600 hover:bg-slate-100 rounded-xl"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold bg-indigo-600 text-white rounded-xl hover:bg-indigo-700 disabled:opacity-60"
+                >
+                  {submitting ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <KeyRound className="w-3.5 h-3.5" />
+                  )}
+                  Save Owner Login
                 </button>
               </div>
             </form>
