@@ -803,6 +803,11 @@ async function startServer(): Promise<void> {
     res.json({ ok: true, savedAt: new Date().toISOString() });
   });
 
+  // Explicit JSON 404 for unknown /api/* paths instead of falling through to Vite/SPA
+  app.use('/api', (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
   // Consistent JSON error handler for API routes (e.g., malformed JSON payloads)
   app.use(
     '/api',

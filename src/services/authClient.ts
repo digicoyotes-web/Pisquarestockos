@@ -51,13 +51,21 @@ async function apiRequest<T>(
   if (token) {
     headers.Authorization = `Bearer ${token}`;
   }
-  const res = await fetch(url, {
-    ...options,
-    headers: {
-      ...headers,
-      ...(options.headers as Record<string, string> | undefined),
-    },
-  });
+
+  const doFetch = () =>
+    fetch(url, {
+      ...options,
+      headers: {
+        ...headers,
+        ...(options.headers as Record<string, string> | undefined),
+      },
+    });
+
+  let res = await doFetch();
+  if (res.status === 404 || res.status === 502 || res.status === 503) {
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    res = await doFetch();
+  }
 
   const data = (await res.json().catch(() => ({}))) as {
     error?: string;
@@ -65,11 +73,11 @@ async function apiRequest<T>(
   };
 
   if (!res.ok) {
-    throw new ApiAuthError(
-      data.error || `Request failed (${res.status})`,
-      res.status,
-      data.code,
-    );
+    const fallbackMessage =
+      res.status === 404
+        ? 'Backend authentication service is not active on this preview URL (404). Reload the Development preview or republish the Shared App to start the server.'
+        : `Request failed (${res.status})`;
+    throw new ApiAuthError(data.error || fallbackMessage, res.status, data.code);
   }
   return data as T;
 }
